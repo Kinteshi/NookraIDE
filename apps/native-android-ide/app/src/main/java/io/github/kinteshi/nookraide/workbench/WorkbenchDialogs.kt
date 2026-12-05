@@ -175,7 +175,16 @@ fun WorkbenchDialogHost(controller: WorkbenchController) {
                         }
                     }
                 }
-                DiffView(dialog.patch, singleFile = dialog.entry != null, hunkActions = actions)
+                val projected = remember(dialog.patch, actions != null) {
+                    if (actions != null) projectGitDiff(dialog.patch) else null
+                }
+                if (projected != null && actions != null) {
+                    AardinkGitDiff(projected, actions)
+                } else {
+                    DiffText(dialog.patch, actions?.takeUnless {
+                        dialog.patch.lineSequence().count { it.startsWith("diff --git ") } > 1
+                    })
+                }
             },
             confirmButton = { TextButton(onClick = { controller.dialog = null }) { Text("Close") } },
         )
@@ -1443,102 +1452,6 @@ private fun GitCloneDialog(controller: WorkbenchController) {
         },
         dismissButton = { TextButton(onClick = { controller.dialog = null }) { Text("Cancel") } },
     )
-}
-
-/** A unified diff with added, removed and hunk lines coloured. */
-/**
- * A file's diff side by side (old left, new right, line numbers, the changed part of a changed
- * line marked), as VS Code's diff editor; "Inline" shows the unified patch. Side by side is the
- * default where the dialog is wide enough.
- */
-@Composable
-private fun DiffView(patch: String, singleFile: Boolean = true, hunkActions: (@Composable (Int) -> Unit)? = null) {
-    // Side by side reads one file's patch; a commit's several files read better inline.
-    val wide = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 700 && singleFile
-    run {
-        var sideBySide by remember { mutableStateOf(wide) }
-        Column {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
-                androidx.compose.material3.FilterChip(selected = sideBySide, onClick = { sideBySide = true }, label = { Text("Side by side") })
-                androidx.compose.material3.FilterChip(selected = !sideBySide, onClick = { sideBySide = false }, label = { Text("Inline") })
-            }
-            if (sideBySide) SideBySideDiff(patch, hunkActions) else DiffText(patch, hunkActions)
-        }
-    }
-}
-
-@Composable
-private fun SideBySideDiff(patch: String, hunkActions: (@Composable (Int) -> Unit)?) {
-    val colors = MaterialTheme.colorScheme
-    val rows = remember(patch) { sideBySideRows(patch) }
-    val removedTint = colors.errorContainer.copy(alpha = 0.45f)
-    val addedTint = androidx.compose.ui.graphics.Color(0x3348B04F)
-    val removedStrong = colors.error.copy(alpha = 0.35f)
-    val addedStrong = androidx.compose.ui.graphics.Color(0x6648B04F)
-    val style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
-    if (rows.isEmpty()) {
-        Text("No changes to show.", color = colors.onSurfaceVariant)
-        return
-    }
-    @Composable
-    fun Side(number: Int?, text: String?, tint: androidx.compose.ui.graphics.Color, strong: androidx.compose.ui.graphics.Color, span: IntRange?, modifier: Modifier) {
-        Row(modifier.background(if (text == null) colors.surfaceContainerHighest.copy(alpha = 0.4f) else tint)) {
-            Text(
-                number?.toString().orEmpty(),
-                style = style,
-                color = colors.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                modifier = Modifier.width(40.dp).padding(end = 6.dp),
-            )
-            val line = text.orEmpty()
-            Text(
-                androidx.compose.ui.text.buildAnnotatedString {
-                    if (span != null && !span.isEmpty() && span.last < line.length) {
-                        append(line.substring(0, span.first))
-                        pushStyle(androidx.compose.ui.text.SpanStyle(background = strong))
-                        append(line.substring(span.first, span.last + 1))
-                        pop()
-                        append(line.substring(span.last + 1))
-                    } else {
-                        append(line.ifEmpty { " " })
-                    }
-                },
-                style = style,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Clip,
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
-    // Each hunk row's number among the hunks, for its actions.
-    val hunkIndex = remember(rows) {
-        var next = 0
-        rows.map { if (it.kind == DiffKind.Hunk) next++ else -1 }
-    }
-    LazyColumn(Modifier.heightIn(max = 560.dp)) {
-        items(rows.size) { position ->
-            val row = rows[position]
-            if (row.kind == DiffKind.Hunk) {
-                HunkHeader(row.left.orEmpty(), style, hunkIndex[position], hunkActions)
-                return@items
-            }
-            val spans = if (row.kind == DiffKind.Changed) changedSpans(row.left.orEmpty(), row.right.orEmpty()) else null
-            Row(Modifier.fillMaxWidth().height(androidx.compose.foundation.layout.IntrinsicSize.Min)) {
-                Side(
-                    row.leftNumber, row.left,
-                    if (row.kind == DiffKind.Removed || row.kind == DiffKind.Changed) removedTint else androidx.compose.ui.graphics.Color.Transparent,
-                    removedStrong, spans?.first, Modifier.weight(1f).fillMaxHeight(),
-                )
-                Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
-                Side(
-                    row.rightNumber, row.right,
-                    if (row.kind == DiffKind.Added || row.kind == DiffKind.Changed) addedTint else androidx.compose.ui.graphics.Color.Transparent,
-                    addedStrong, spans?.second, Modifier.weight(1f).fillMaxHeight(),
-                )
-            }
-        }
-    }
 }
 
 /** A hunk's `@@` line, with its Stage / Unstage / Discard buttons when the diff is a file's change. */

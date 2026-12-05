@@ -3593,6 +3593,18 @@ Tested Nookra IDE Dev on the Galaxy Tab S11 Ultra against a throwaway workspace 
 * **Tablet:** plain Markdown rendered without a WebView; a raw HTML block used the WebView. The full-screen
   chart opened Android's share sheet with a nonblank 2792 × 1508 PNG. No share target was selected.
 
+## 95. Aardink Git diff dialog (G42; 12-05; done)
+
+The single-file Git status dialog uses Aardink's read-only `CodeDiffEditorLayout`, side by side at wide widths and
+inline in narrow windows. On a wide window, the user can switch to inline. F7 and Shift+F7 navigate changes, and
+the hunk arrows work without a keyboard. The buffers show the context Git supplied, and the hunk header carries
+the original source line ranges. Stage, unstage and discard still use the original Git patch and hunk index.
+Multi-file, binary and unsupported patches retain the unified patch view.
+
+* **Tests:** `GitDiffProjectionTest` covers context, hunk coordinates, line endings and unsupported patches.
+* **Tablet:** F7 and Shift+F7 moved between two hunks. Stage applied just the selected hunk, verified against the
+  fixture's Git index; the other hunk remained unstaged.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3620,7 +3632,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | **On its own** | G12 | 64 | Done in 85 | Replaced Gemini CLI (`@google/gemini-cli` on Node.js) with Google Antigravity CLI v1.5.12 standalone binary (`antigravity acp --stdio`), pinned SHA-256 for `aarch64`/`x86_64`, `antigravity acp --login && exit`, legacy `"gemini"` setting migration |
 | | G19 | – | Done in 81 | Debugger hover values while paused (`evaluate(context="hover")`) + Copilot partial accept word-by-word (`Ctrl+Right`) |
 | | G11 | – | ? | Copilot exits after a daemon restart (watching) |
-| **12. From the Aardink 0.12 review** (12-05) | G42 | – | M | The Git diff dialog on Aardink's `CodeDiffEditorLayout`: coloured side by side (inline when narrow), F7 between changes; our hunk stage/discard actions kept |
+| **12. From the Aardink 0.12 review** (12-05) | G42 | Done in 95 | M | The Git diff dialog uses Aardink, with responsive layout, F7 navigation and original Git hunk actions |
 | | G43 | – | M | Semantic colours for the visible lines first, through `LanguageService.semanticTokens(range)` (`textDocument/semanticTokens/range`) |
 | **13. Fewer WebViews** (user, 12-05) | G44 | done (92) | L | Plotly figures drawn natively; plotly.js stays for what isn't drawn natively. Tablet check is A22 |
 | | G46 | Done in 94 | S–M | Native Plotly charts open full screen in the plot viewer and export as PNG |
