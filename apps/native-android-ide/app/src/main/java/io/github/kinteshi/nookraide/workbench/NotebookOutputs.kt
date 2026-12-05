@@ -203,11 +203,11 @@ private fun OutputMenuButton(
                     )
                 }
             }
-            if (shown == OutputView.Image || shown == OutputView.Svg) {
+            if (shown == OutputView.Image || shown == OutputView.Svg || shown == OutputView.Plotly) {
                 DropdownMenuItem(
                     text = { Text("Open in plot viewer") },
                     leadingIcon = { Icon(Icons.Outlined.OpenInFull, contentDescription = null) },
-                    onClick = { onOpenChange(false); controller.openPlotViewer(session, cell, index) },
+                    onClick = { onOpenChange(false); controller.openPlotViewer(session, cell, index, imageOnly = shown != OutputView.Plotly) },
                 )
             }
             HorizontalDivider()
@@ -351,7 +351,7 @@ internal fun CellOutput(
             val dark = LocalDarkTheme.current
             // "Open plots with a tap": the plot viewer, to zoom, browse, save and share.
             val openPlot = if (settings.plotViewerOnTap) {
-                Modifier.noKeyFocus().clickable { controller.openPlotViewer(session, cell, index) }
+                Modifier.noKeyFocus().clickable { controller.openPlotViewer(session, cell, index, imageOnly = true) }
             } else {
                 Modifier
             }

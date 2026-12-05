@@ -10489,25 +10489,37 @@ class WorkbenchController(private val context: Context) {
     // Plot viewer -------------------------------------------------------------------------------
 
     /** The plot viewer's notebook (or Interactive window) and which of its plots it shows. */
-    data class PlotViewerState(val session: NotebookSession, val index: Int)
+    data class PlotViewerState(
+        val session: NotebookSession,
+        val index: Int,
+        val nativePlotly: Boolean,
+        val imageOnlyIndex: Int? = null,
+    )
 
     var plotViewer by mutableStateOf<PlotViewerState?>(null)
         private set
 
-    fun openPlotViewer(session: NotebookSession, cell: NotebookCell, outputIndex: Int) {
-        val index = notebookPlots(session.notebook.cells).indexOfFirst { it.cellId == cell.id && it.outputIndex == outputIndex }
-        plotViewer = PlotViewerState(session, index.coerceAtLeast(0))
+    fun openPlotViewer(session: NotebookSession, cell: NotebookCell, outputIndex: Int, imageOnly: Boolean) {
+        val nativePlotly = !imageOnly || (settings.renderPlotly && settings.nativePlotly)
+        val index = notebookPlots(session.notebook.cells, nativePlotly)
+            .indexOfFirst { it.cellId == cell.id && it.outputIndex == outputIndex }
+        if (index < 0) {
+            status = "This output is not available in the plot viewer"
+            return
+        }
+        plotViewer = PlotViewerState(session, index, nativePlotly, imageOnlyIndex = index.takeIf { imageOnly })
     }
 
     /** "Jupyter: Show Plot Viewer": the newest plot of the active notebook or Interactive window. */
     fun showPlotViewer() {
         val session = activeNotebook ?: activeInteractive ?: shownInteractive
-        val count = session?.let { notebookPlots(it.notebook.cells).size } ?: 0
+        val nativePlotly = settings.renderPlotly && settings.nativePlotly
+        val count = session?.let { notebookPlots(it.notebook.cells, nativePlotly).size } ?: 0
         if (session == null || count == 0) {
             status = "No plots in this notebook yet"
             return
         }
-        plotViewer = PlotViewerState(session, count - 1)
+        plotViewer = PlotViewerState(session, count - 1, nativePlotly)
     }
 
     fun showPlot(index: Int) {

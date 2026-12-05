@@ -119,7 +119,7 @@ internal fun NativePlotlyOutput(figure: JsonObject, dark: Boolean, modifier: Mod
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun PlotlyChart(figure: PlotFigure, height: Int, modifier: Modifier) {
+internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     val measurer = rememberTextMeasurer()
     // Kept across in-place updates of the same output (display_id), as plotly.js keeps a user's zoom with uirevision.
@@ -172,7 +172,7 @@ private fun PlotlyChart(figure: PlotFigure, height: Int, modifier: Modifier) {
     Column(modifier.fillMaxWidth().semantics { contentDescription = description }) {
         figure.title?.let { Text(it, style = MaterialTheme.typography.titleSmall, color = colors.onSurface, modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)) }
         Box(
-            Modifier.fillMaxWidth().height((height - 60).coerceAtLeast(160).dp)
+            Modifier.fillMaxWidth().then(if (height == null) Modifier.weight(1f) else Modifier.height((height - 60).coerceAtLeast(160).dp))
                 .onGloballyPositioned { if (pie == null) OwnZoomAreas.areas[zoomArea] = it.boundsInWindow() },
         ) {
             Canvas(

@@ -66,6 +66,13 @@ such as one in Documents, on a USB drive or synced by another app, as the worksp
 find in files and the file actions work there without the guest. Terminals, language servers, Copilot, Git and
 debugging run in the guest, so they're only there when it's connected.
 
+### Markdown and notebook charts
+
+In current source builds, ordinary Markdown previews are drawn natively and follow the editor when opened beside it.
+Previews that need HTML rendering keep the WebView. Supported Plotly notebook outputs are interactive native charts.
+Use the output's **Open in plot viewer** action for a full-screen chart, then **Share** to send its current view as a PNG.
+Figures the native chart can't draw are still shown with plotly.js in the notebook.
+
 ## Updating
 
 For installations with the former QuireCode app ID, Nookra IDE installs as a **separate app**: Android does not

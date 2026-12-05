@@ -393,16 +393,20 @@ internal fun NotebookMarkdown(controller: WorkbenchController, markdown: String,
         MarkdownCellPage(controller, markdown, protected, source, katex = renderLatex && protected.math.isNotEmpty(), modifier = modifier)
         return
     }
-    val colors = MaterialTheme.colorScheme
-    val dark = LocalDarkTheme.current
-    val context = MarkdownContext(
-        source,
-        InlineColors(colors.primary, colors.onSurface, colors.surfaceContainerHigh, colors.onSurfaceVariant),
-        syntaxPalette(controller.settings.syntaxColors, colors, dark),
-    )
+    val context = markdownContext(controller, source)
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { MarkdownBlocks(document, context, 0) }
     }
+}
+
+@Composable
+internal fun markdownContext(controller: WorkbenchController, source: MarkdownSource): MarkdownContext {
+    val colors = MaterialTheme.colorScheme
+    return MarkdownContext(
+        source,
+        InlineColors(colors.primary, colors.onSurface, colors.surfaceContainerHigh, colors.onSurfaceVariant),
+        syntaxPalette(controller.settings.syntaxColors, colors, LocalDarkTheme.current),
+    )
 }
 
 /**
@@ -429,7 +433,7 @@ internal fun ChatMarkdown(controller: WorkbenchController, markdown: String, mod
     }
 }
 
-private class MarkdownContext(
+internal class MarkdownContext(
     val source: MarkdownSource,
     val colors: InlineColors,
     val palette: SyntaxPalette,
@@ -451,7 +455,7 @@ private fun MarkdownBlocks(parent: Node, context: MarkdownContext, depth: Int) {
 }
 
 @Composable
-private fun MarkdownBlock(node: Node, context: MarkdownContext, depth: Int) {
+internal fun MarkdownBlock(node: Node, context: MarkdownContext, depth: Int) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     when (node) {
@@ -463,7 +467,7 @@ private fun MarkdownBlock(node: Node, context: MarkdownContext, depth: Int) {
                 node.level == 3 -> typography.titleMedium
                 else -> typography.titleSmall
             }
-            Text(remember(node) { context.inline(node) }, style = style.copy(fontWeight = FontWeight.SemiBold))
+            Text(remember(node, context.colors, context.source) { context.inline(node) }, style = style.copy(fontWeight = FontWeight.SemiBold))
             if (node.level <= 2 && !context.compact) HorizontalDivider(Modifier.padding(top = 4.dp), color = colors.outlineVariant)
         }
         is Paragraph -> {
@@ -471,7 +475,7 @@ private fun MarkdownBlock(node: Node, context: MarkdownContext, depth: Int) {
             if (image != null && image.next == null) {
                 MarkdownImage(image.destination, plainText(image), context)
             } else {
-                Text(remember(node) { context.inline(node) }, style = typography.bodyMedium)
+                Text(remember(node, context.colors, context.source) { context.inline(node) }, style = typography.bodyMedium)
             }
         }
         is BlockQuote -> Row(Modifier.height(IntrinsicSize.Min)) {

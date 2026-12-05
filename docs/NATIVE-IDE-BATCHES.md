@@ -3580,6 +3580,19 @@ Tested Nookra IDE Dev on the Galaxy Tab S11 Ultra against a throwaway workspace 
   A 40,000-line file opened while a terminal command was streaming from the host daemon.
 * **Still open:** physical S Pen handwriting, native versus plotly.js frame times, and concurrent load in the tablet guest.
 
+## 94. Native Markdown preview and full-screen Plotly export (G45, G46; 12-05; done)
+
+* Markdown file previews reuse the notebook's native blocks. Parsing is debounced off the UI thread, only visible
+  blocks are composed, and side-by-side mode follows editor source lines. Raw HTML, math and inline images that
+  need the existing HTML rendering path retain it; the relative link and image resolution still uses the file's folder.
+* A supported Plotly output can open in the same full-screen viewer as the notebook's PNG, JPEG and SVG plots.
+  Share, copy and save export the current chart as PNG; existing image formats and the explicit image view keep
+  their behavior. Charts needing plotly.js still use it in the notebook.
+* **Tests:** `MarkdownCellsTest` checks source lines and native/HTML routing; `PlotViewerTest` checks mixed charts,
+  images and unsupported figures in notebook order.
+* **Tablet:** plain Markdown rendered without a WebView; a raw HTML block used the WebView. The full-screen
+  chart opened Android's share sheet with a nonblank 2792 × 1508 PNG. No share target was selected.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3610,8 +3623,8 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | **12. From the Aardink 0.12 review** (12-05) | G42 | – | M | The Git diff dialog on Aardink's `CodeDiffEditorLayout`: coloured side by side (inline when narrow), F7 between changes; our hunk stage/discard actions kept |
 | | G43 | – | M | Semantic colours for the visible lines first, through `LanguageService.semanticTokens(range)` (`textDocument/semanticTokens/range`) |
 | **13. Fewer WebViews** (user, 12-05) | G44 | done (92) | L | Plotly figures drawn natively; plotly.js stays for what isn't drawn natively. Tablet check is A22 |
-| | G46 | – | S–M | Open a native chart full screen in the plot viewer, and share it as PNG |
-| | G45 | – | S–M | Markdown file preview without a WebView when it has no math or raw HTML (the cells' native renderer) |
+| | G46 | Done in 94 | S–M | Native Plotly charts open full screen in the plot viewer and export as PNG |
+| | G45 | Done in 94 | S–M | Plain Markdown file preview uses the cells' native renderer; HTML fallback remains |
 | | G41 | Done in 76 | S | **Zero-download syntax highlighting via `com.aardarch:aardink-languages:0.10.0`** (user, 11-17). Done in batch 76 (with stability pass): wired `BuiltInLanguages` (20 languages, `PlainText` excluded) ahead of `tm4e` + Open VSX Grammar Packs (with `languagePackOffer` quiet for built-in files and `(built in)` noted in the pack picker), added `BuiltInSemanticTokenizer` (`lastRawResult` `ScanCache` preservation) while keeping `LanguageConfiguration` (`A14`) disabled, keyed Markdown side-preview editors by path, and mapped `SyntaxPalette` (`classic` / `materialYou`), `HighContrast` font styles, and `EditorThemeParser.fromJson` (imported JSON themes) onto Aardink `TokenType` entries |
 | **8. First run and connections** | – | – | – | Done in batch 61 (G22): the status in the chip, a calm banner, the Connections dialog. The request was: Rework the first run, setup, connection management and the offline experience (user, 11-09). The red banner when the guest is away is alarming while the app is still usable offline: say it calmly. The connection chip shows the whole status; a tap opens one dialog to choose a connection, create new ones (tablet guest, computer), and troubleshoot (port forwarding, guest stopped, pairing again). Builds on R7's Get started card and Connect-leads-to-setup |
 | **9. Files in and out of the app** (user, 11-09) | G24 | – | Done in 62 | **Explorer's selection, with an action bar below.** The multi-selection exists (Ctrl+tap, Shift+tap, Select in a row's menu) but only drag and drop uses it: while something is selected, a bar under Explorer with what applies to all of it (share, download, copy path, move, delete, clear the selection), and an easy way in by touch (long press). The other items' actions go there |

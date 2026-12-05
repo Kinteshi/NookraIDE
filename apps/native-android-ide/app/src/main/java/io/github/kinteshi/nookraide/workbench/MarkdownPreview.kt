@@ -6,32 +6,50 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.kinteshi.nookraide.document.DocumentSession
 import com.google.gson.Gson
 import java.io.ByteArrayInputStream
 import java.security.SecureRandom
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import org.commonmark.ext.autolink.AutolinkExtension
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
 import org.commonmark.ext.gfm.tables.TablesExtension
 import org.commonmark.ext.task.list.items.TaskListItemsExtension
 import org.commonmark.node.Block
 import org.commonmark.node.Document
+import org.commonmark.node.Image
+import org.commonmark.node.Node
+import org.commonmark.node.Paragraph
 import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
 import org.commonmark.renderer.html.AttributeProvider
 import org.commonmark.renderer.html.HtmlRenderer
+import kotlin.math.roundToInt
 
 /**
  * Markdown as VS Code's preview renders it: CommonMark with GitHub's tables, strikethrough, task
@@ -59,9 +77,28 @@ internal object MarkdownRenderer {
         }
         .build()
 
-    fun render(markdown: String): String = renderer.render(parser.parse(markdown))
+    fun render(markdown: String): String = render(parse(markdown))
+
+    fun render(document: Node): String = renderer.render(document)
 
     fun parse(markdown: String): org.commonmark.node.Node = parser.parse(markdown)
+}
+
+internal fun nativeMarkdownPreviewBlocks(text: String, document: Node): List<Node>? {
+    if (hasRawHtml(document) || protectMath(text).math.isNotEmpty()) return null
+    // The native renderer displays standalone images; keep inline images in the HTML preview.
+    fun hasInlineImage(parent: Node): Boolean =
+        generateSequence(parent.firstChild) { it.next }.any { child ->
+            if (child is Image) parent !is Paragraph || child.previous != null || child.next != null
+            else hasInlineImage(child)
+        }
+    if (hasInlineImage(document)) return null
+    return generateSequence(document.firstChild) { it.next }.toList()
+}
+
+private sealed interface MarkdownPreviewContent {
+    data class Native(val blocks: List<Node>) : MarkdownPreviewContent
+    data class Web(val html: String) : MarkdownPreviewContent
 }
 
 internal fun Color.css(): String = "#%06X".format(toArgb() and 0xFFFFFF)
@@ -146,20 +183,76 @@ private val random = SecureRandom()
  * its folder ([MARKDOWN_BASE_HOST]); images come from the guest, links go through
  * [WorkbenchController.openMarkdownLink]. With [followEditor] it scrolls with the editor.
  */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun MarkdownPreview(controller: WorkbenchController, document: DocumentSession, followEditor: Boolean, modifier: Modifier = Modifier) {
     controller.editRevision
     controller.documentRevision
-    val colors = MaterialTheme.colorScheme
     val text = document.text
-    // A short pause while typing, so a long file isn't rendered on every key.
-    val html by produceState(remember(document.path) { MarkdownRenderer.render(text) }, text) {
-        delay(150)
-        value = MarkdownRenderer.render(text)
+    val path = document.path
+    key(path) { MarkdownPreviewContent(controller, path, text, followEditor, modifier) }
+}
+
+@Composable
+private fun MarkdownPreviewContent(controller: WorkbenchController, path: String, text: String, followEditor: Boolean, modifier: Modifier) {
+    val content by produceState<MarkdownPreviewContent?>(null, text) {
+        if (value != null) delay(150)
+        value = withContext(Dispatchers.Default) {
+            val parsed = MarkdownRenderer.parse(text)
+            nativeMarkdownPreviewBlocks(text, parsed)?.let { MarkdownPreviewContent.Native(it) }
+                ?: MarkdownPreviewContent.Web(MarkdownRenderer.render(parsed))
+        }
     }
+    when (val preview = content) {
+        is MarkdownPreviewContent.Native -> {
+            val source = remember(controller, path) { controller.markdownSource(path, null) }
+            val context = markdownContext(controller, source)
+            val list = rememberLazyListState()
+            if (followEditor) {
+                val sourceLines = remember(preview) {
+                    var line = 0
+                    preview.blocks.map { block -> (block.sourceSpans.firstOrNull()?.lineIndex ?: line).also { line = it } }
+                }
+                LaunchedEffect(controller.editorViewportTick, preview) {
+                    if (sourceLines.isEmpty()) return@LaunchedEffect
+                    val first = controller.editorSurface?.visibleLines?.first ?: return@LaunchedEffect
+                    val match = sourceLines.binarySearch(first)
+                    val index = if (match >= 0) match else (-match - 2).coerceAtLeast(0)
+                    if (list.firstVisibleItemIndex != index) list.scrollToItem(index)
+                    val last = preview.blocks[index].sourceSpans.lastOrNull()?.lineIndex ?: sourceLines[index]
+                    val lines = last - sourceLines[index] + 1
+                    val item = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+                    if (item != null && lines > 0) {
+                        val fraction = (first - sourceLines[index]).coerceIn(0, lines - 1).toFloat() / lines
+                        val offset = (fraction * item.size).roundToInt()
+                        if (list.firstVisibleItemScrollOffset != offset) list.scrollToItem(index, offset)
+                    }
+                }
+            }
+            Box(modifier) {
+                SelectionContainer {
+                    LazyColumn(
+                        modifier = Modifier.widthIn(max = 920.dp).fillMaxSize(),
+                        state = list,
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(preview.blocks) { block -> MarkdownBlock(block, context, 0) }
+                        if (followEditor) item { Spacer(Modifier.fillParentMaxHeight(0.4f)) }
+                    }
+                }
+            }
+        }
+        is MarkdownPreviewContent.Web -> MarkdownWebPreview(controller, path, preview.html, followEditor, modifier)
+        null -> Spacer(modifier)
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun MarkdownWebPreview(controller: WorkbenchController, path: String, html: String, followEditor: Boolean, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
     val nonce = remember { ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) } }
-    val directory = document.path.substringBeforeLast('/', "")
+    val directory = path.substringBeforeLast('/', "")
     val baseUrl = markdownBaseUrl(directory)
     val holder = remember { arrayOfNulls<WebView>(1) }
     // What the page should show; an edit before the page finished loading is applied then.
