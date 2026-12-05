@@ -222,7 +222,10 @@ internal fun outputViews(output: JsonObject): List<OutputView> {
     val data = output.getAsJsonObject("data") ?: return emptyList()
     val html = data.get("text/html")?.let(NotebookDocument::multiline)
     return buildList {
-        if (data.get(PLOTLY_MIME)?.isJsonObject == true) add(OutputView.Plotly)
+        data.get(PLOTLY_MIME)?.takeIf { it.isJsonObject }?.let {
+            if (plotlyNativeSupported(it.asJsonObject)) add(OutputView.Plotly)
+            add(OutputView.PlotlyWeb)
+        }
         if (vegaSpec(data) != null) add(OutputView.Vega)
         if (data.has("image/png") || data.has("image/jpeg")) add(OutputView.Image)
         if (data.has(SVG_MIME)) add(OutputView.Svg)
@@ -242,7 +245,8 @@ internal fun outputViews(output: JsonObject): List<OutputView> {
 internal fun shownView(views: List<OutputView>, presentation: OutputPresentation, settings: WorkbenchSettings, scripted: Boolean = false): OutputView? =
     presentation.view?.takeIf { it in views } ?: views.firstOrNull { view ->
         when (view) {
-            OutputView.Plotly -> settings.renderPlotly
+            OutputView.Plotly -> settings.renderPlotly && settings.nativePlotly
+            OutputView.PlotlyWeb -> settings.renderPlotly
             OutputView.Vega -> settings.scriptOutputs
             OutputView.Latex -> settings.renderLatex
             OutputView.Table -> settings.nativeTables
@@ -383,7 +387,8 @@ internal fun CellOutput(
                 return
             }
             when (shownView(views, presentation, settings, scripted)) {
-                OutputView.Plotly -> PlotlyOutput(data.getAsJsonObject(PLOTLY_MIME), dark, modifier)
+                OutputView.Plotly -> NativePlotlyOutput(data.getAsJsonObject(PLOTLY_MIME), dark, modifier)
+                OutputView.PlotlyWeb -> PlotlyOutput(data.getAsJsonObject(PLOTLY_MIME), dark, modifier)
                 OutputView.Vega -> {
                     val page = remember(output, dark) { vegaSpec(data)?.let { (kind, version, spec) -> vegaPage(kind, version, spec, dark) } }
                     if (page != null) ScriptOutput(page, modifier, minHeightDp = 120) else OutputText(mime("text/plain"), colors.onSurface, modifier)

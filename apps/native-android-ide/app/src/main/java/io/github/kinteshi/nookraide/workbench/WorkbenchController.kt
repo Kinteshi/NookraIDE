@@ -8655,7 +8655,8 @@ class WorkbenchController(private val context: Context) {
     fun onTouchpadPinch(event: android.view.MotionEvent): Boolean {
         if (!settings.pinchToZoom) return false
         editorSurface?.touchpadPinch(event)?.let { return it }
-        if (fontZoomAreas.values.none { it.contains(androidx.compose.ui.geometry.Offset(event.x, event.y)) }) return false
+        val at = androidx.compose.ui.geometry.Offset(event.x, event.y)
+        if (fontZoomAreas.values.none { it.contains(at) } || OwnZoomAreas.contains(at)) return false
         touchpadPinchFactor(event)?.let(::pinchZoom)
         if (event.actionMasked == android.view.MotionEvent.ACTION_UP || event.actionMasked == android.view.MotionEvent.ACTION_CANCEL) endPinchZoom()
         return true

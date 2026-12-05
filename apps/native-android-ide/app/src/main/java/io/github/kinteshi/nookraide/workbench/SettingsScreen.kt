@@ -640,7 +640,16 @@ private fun LazyListScope.notebooks(settings: WorkbenchSettings, set: SetSetting
             set(WorkbenchSettings.LIVE_WIDGETS, it)
         }
     }
-    item { SwitchRow(Icons.Outlined.InsertChart, "Draw Plotly figures", "Interactive charts in cell outputs; loads plotly.js from cdn.plot.ly the first time", settings.renderPlotly) { set(WorkbenchSettings.RENDER_PLOTLY, it) } }
+    item { SwitchRow(Icons.Outlined.InsertChart, "Draw Plotly figures", "Interactive charts in cell outputs; off shows their picture or text", settings.renderPlotly) { set(WorkbenchSettings.RENDER_PLOTLY, it) } }
+    item {
+        ChoiceRow(
+            Icons.Outlined.InsertChart,
+            "Plotly renderer",
+            "Native draws line, scatter, bar, histogram, box, heatmap and pie charts in the app (tap for values, pinch to zoom, legend to filter); the rest, and everything with plotly.js, loads it from cdn.plot.ly the first time",
+            listOf("native" to "Native, plotly.js for the rest", "webview" to "Always plotly.js"),
+            if (settings.nativePlotly) "native" else "webview",
+        ) { set(WorkbenchSettings.PLOTLY_RENDERER, it) }
+    }
     item {
         SwitchRow(Icons.Outlined.Refresh, "Plotly figures update in place", "display(fig, display_id=True) and its update() redraw one figure; applies to kernels started from now on", settings.plotlyDisplayIds) {
             set(WorkbenchSettings.PLOTLY_DISPLAY_IDS, it)

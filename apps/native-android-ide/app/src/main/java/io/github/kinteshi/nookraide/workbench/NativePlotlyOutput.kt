@@ -1,0 +1,708 @@
+package io.github.kinteshi.nookraide.workbench
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PointMode
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.google.gson.JsonObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** The part of the data the chart shows; null fields follow autorange. */
+private data class PlotView(val x: ClosedFloatingPointRange<Double>, val y: ClosedFloatingPointRange<Double>)
+
+/** What a tap or the mouse points at, drawn as a tooltip. */
+private class PlotHover(val at: Offset, val color: Int, val lines: List<String>)
+
+/** Where the plot area sat at the last draw, for gestures to map pixels back to data. */
+private class PlotGeometry {
+    var area = Rect.Zero
+    var x = 0.0..1.0
+    var y = 0.0..1.0
+    var xReversed = false
+    var yReversed = false
+
+    fun px(v: Double): Float = (area.left + (if (xReversed) x.endInclusive - v else v - x.start) / (x.endInclusive - x.start) * area.width).toFloat()
+    fun py(v: Double): Float = (area.bottom - (if (yReversed) y.endInclusive - v else v - y.start) / (y.endInclusive - y.start) * area.height).toFloat()
+    fun dataX(p: Float): Double = (p - area.left) / area.width.toDouble() * (x.endInclusive - x.start).let { if (xReversed) -it else it } + (if (xReversed) x.endInclusive else x.start)
+    fun dataY(p: Float): Double = (area.bottom - p) / area.height.toDouble() * (y.endInclusive - y.start).let { if (yReversed) -it else it } + (if (yReversed) y.endInclusive else y.start)
+}
+
+/**
+ * A Plotly figure drawn natively when [plotlyFigure] reads it, otherwise by plotly.js ([PlotlyOutput]). Read off the
+ * main thread; the space it takes is held meanwhile so the list doesn't jump.
+ */
+@Composable
+internal fun NativePlotlyOutput(figure: JsonObject, dark: Boolean, modifier: Modifier = Modifier) {
+    val height = figure.getAsJsonObject("layout")?.get("height")?.takeIf { it.isJsonPrimitive }?.asDouble?.toInt()?.coerceIn(200, 1200) ?: 450
+    val read by produceState<Result<PlotFigure?>?>(null, figure) { value = withContext(Dispatchers.Default) { runCatching { plotlyFigure(figure) } } }
+    when (val result = read) {
+        null -> Box(modifier.fillMaxWidth().height(height.dp))
+        else -> {
+            val plot = result.getOrNull()
+            if (plot != null) PlotlyChart(plot, height, modifier) else PlotlyOutput(figure, dark, modifier)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@Composable
+private fun PlotlyChart(figure: PlotFigure, height: Int, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val measurer = rememberTextMeasurer()
+    // Kept across in-place updates of the same output (display_id), as plotly.js keeps a user's zoom with uirevision.
+    var hidden by remember { mutableStateOf(figure.traces.indices.filter { figure.traces[it].hidden }.toSet()) }
+    var view by remember { mutableStateOf<PlotView?>(null) }
+    var hover by remember { mutableStateOf<PlotHover?>(null) }
+    val geometry = remember { PlotGeometry() }
+    val pie = figure.pie
+    val auto = remember(figure, hidden) {
+        figure.arrange(hidden)
+        figure.autoRange(hidden)
+    }
+    val heatBitmaps = remember(figure) { HashMap<Pair<Boolean, Boolean>, ImageBitmap>() }
+    val style = TextStyle(fontSize = 11.sp, color = colors.onSurfaceVariant)
+    val tooltipStyle = TextStyle(fontSize = 12.sp, color = colors.onSurface)
+    val description = remember(figure) {
+        buildString {
+            append("Chart")
+            figure.title?.let { append(": ").append(it) }
+            val kinds = figure.traces.map { it::class.simpleName.orEmpty().removeSuffix("Trace").lowercase() }.distinct()
+            append(" (").append(kinds.joinToString()).append(")")
+            figure.x.title?.let { append(", x: ").append(it) }
+            figure.y.title?.let { append(", y: ").append(it) }
+        }
+    }
+
+    fun zoomAround(factorX: Double, factorY: Double, centre: Offset) {
+        val current = view ?: PlotView(auto.first, auto.second)
+        val cx = geometry.dataX(centre.x)
+        val cy = geometry.dataY(centre.y)
+        // Held between a billionth and a thousand times the autorange span, so the axes stay finite and drawable.
+        fun scale(r: ClosedFloatingPointRange<Double>, home: ClosedFloatingPointRange<Double>, c: Double, f: Double): ClosedFloatingPointRange<Double> {
+            val homeSpan = (home.endInclusive - home.start).coerceAtLeast(1e-300)
+            val span = ((r.endInclusive - r.start) / f).coerceIn(homeSpan * 1e-9, homeSpan * 1e3)
+            val ratio = if (r.endInclusive > r.start) (c - r.start) / (r.endInclusive - r.start) else 0.5
+            val start = c - span * ratio
+            return start..(start + span)
+        }
+        view = PlotView(scale(current.x, auto.first, cx, factorX), scale(current.y, auto.second, cy, factorY))
+    }
+    fun panBy(dx: Float, dy: Float) {
+        val current = view ?: return
+        val sx = (current.x.endInclusive - current.x.start) / geometry.area.width * (if (geometry.xReversed) -1 else 1)
+        val sy = (current.y.endInclusive - current.y.start) / geometry.area.height * (if (geometry.yReversed) -1 else 1)
+        view = PlotView((current.x.start - dx * sx)..(current.x.endInclusive - dx * sx), (current.y.start + dy * sy)..(current.y.endInclusive + dy * sy))
+    }
+
+    val zoomArea = remember { Any() }
+    DisposableEffect(zoomArea) { onDispose { OwnZoomAreas.areas.remove(zoomArea) } }
+    Column(modifier.fillMaxWidth().semantics { contentDescription = description }) {
+        figure.title?.let { Text(it, style = MaterialTheme.typography.titleSmall, color = colors.onSurface, modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)) }
+        Box(
+            Modifier.fillMaxWidth().height((height - 60).coerceAtLeast(160).dp)
+                .onGloballyPositioned { if (pie == null) OwnZoomAreas.areas[zoomArea] = it.boundsInWindow() },
+        ) {
+            Canvas(
+                Modifier.fillMaxSize()
+                    .pointerInput(figure, hidden) {
+                        val reach = 24.dp.toPx()
+                        detectTapGestures(
+                            onTap = { at -> hover = hitTest(figure, hidden, geometry, at, reach) },
+                            onDoubleTap = { view = null; hover = null },
+                        )
+                    }
+                    .pointerInput(figure, hidden, auto) {
+                        val reach = 24.dp.toPx()
+                        // The mouse: hover shows the nearest point, Ctrl with the wheel zooms.
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull() ?: continue
+                                when (event.type) {
+                                    PointerEventType.Scroll -> if (pie == null && event.keyboardModifiers.isCtrlPressed) {
+                                        val delta = event.changes.sumOf { it.scrollDelta.y.toDouble() }
+                                        if (delta != 0.0) {
+                                            val f = if (delta < 0) 1.25 else 0.8
+                                            zoomAround(f, f, change.position)
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                    PointerEventType.Move -> if (change.type == PointerType.Mouse && !change.pressed) hover = hitTest(figure, hidden, geometry, change.position, reach)
+                                    PointerEventType.Exit -> if (change.type == PointerType.Mouse) hover = null
+                                    else -> Unit
+                                }
+                            }
+                        }
+                    }
+                    .pointerInput(figure, auto) {
+                        if (pie != null) return@pointerInput
+                        // Two fingers zoom; one finger pans only once zoomed, so a chart doesn't trap the notebook's scrolling.
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val fingers = event.changes.count { it.pressed }
+                                if (fingers >= 2) {
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    if (zoom != 1f) zoomAround(zoom.toDouble(), zoom.toDouble(), event.calculateCentroid())
+                                    if (pan != Offset.Zero && view != null) panBy(pan.x, pan.y)
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                } else if (fingers == 1 && view != null) {
+                                    val pan = event.calculatePan()
+                                    if (pan != Offset.Zero) {
+                                        panBy(pan.x, pan.y)
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    },
+            ) {
+                if (pie != null) {
+                    drawPie(pie, hidden, geometry, measurer, style)
+                } else {
+                    val shown = view ?: PlotView(auto.first, auto.second)
+                    drawCartesian(figure, hidden, shown, geometry, measurer, style, colors.outlineVariant, colors.onSurfaceVariant, heatBitmaps)
+                }
+                hover?.let { drawTooltip(it, measurer, tooltipStyle, colors.surfaceContainerHigh, colors.outline) }
+            }
+            if (view != null) {
+                TextButton(onClick = { view = null; hover = null }, modifier = Modifier.align(Alignment.TopEnd)) { Text("Reset") }
+            }
+        }
+        if (figure.showLegend) {
+            val entries: List<Pair<String, Int>> = pie?.let { p -> p.labels.mapIndexed { i, label -> label to p.colors[i] } }
+                ?: figure.traces.filter { it.showLegend && it !is HeatmapTrace }.map { it.name to it.color }
+            val indexes: List<Int> = if (pie != null) pie.labels.indices.toList() else figure.traces.indices.filter { figure.traces[it].showLegend && figure.traces[it] !is HeatmapTrace }
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                entries.forEachIndexed { n, (name, color) ->
+                    val index = indexes[n]
+                    val off = index in hidden
+                    Row(
+                        Modifier
+                            .combinedClickable(
+                                onClickLabel = if (off) "Show $name" else "Hide $name",
+                                onLongClickLabel = "Show only $name",
+                                onLongClick = { hidden = (indexes.toSet() - index) },
+                                onClick = { hidden = if (off) hidden - index else hidden + index },
+                            )
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(10.dp).background(Color(color).copy(alpha = if (off) 0.25f else 1f), CircleShape))
+                        Text(name.ifEmpty { "trace ${index + 1}" }, style = MaterialTheme.typography.labelMedium, color = if (off) colors.onSurfaceVariant.copy(alpha = 0.5f) else colors.onSurface)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Drawing ---------------------------------------------------------------------------------------------------------
+
+private fun DrawScope.drawCartesian(
+    figure: PlotFigure,
+    hidden: Set<Int>,
+    view: PlotView,
+    geometry: PlotGeometry,
+    measurer: TextMeasurer,
+    style: TextStyle,
+    grid: Color,
+    axisText: Color,
+    heatBitmaps: HashMap<Pair<Boolean, Boolean>, ImageBitmap>,
+) {
+    val heatmap = figure.heatmap
+    val two = figure.x.type == PlotAxisType.Date
+    val left = 56.dp.toPx() + (if (figure.y.title != null) 16.dp.toPx() else 0f)
+    val bottom = (if (two) 40.dp else 26.dp).toPx() + (if (figure.x.title != null) 16.dp.toPx() else 0f)
+    val right = if (heatmap != null) 64.dp.toPx() else 12.dp.toPx()
+    val area = Rect(left, 8.dp.toPx(), size.width - right, size.height - bottom)
+    if (area.width <= 10 || area.height <= 10) return
+    geometry.area = area
+    geometry.x = view.x
+    geometry.y = view.y
+    geometry.xReversed = figure.x.reversed
+    geometry.yReversed = figure.y.reversed
+
+    // Grid and ticks.
+    val xTicks = plotTicks(figure.x, view.x.start, view.x.endInclusive, area.width, 100.dp.toPx())
+    val yTicks = plotTicks(figure.y, view.y.start, view.y.endInclusive, area.height, 48.dp.toPx())
+    val hairline = 1.dp.toPx()
+    for (tick in xTicks) {
+        val x = geometry.px(tick.value)
+        if (figure.x.type != PlotAxisType.Category) drawLine(grid, Offset(x, area.top), Offset(x, area.bottom), hairline)
+        val text = measurer.measure(tick.label, style)
+        drawText(text, topLeft = Offset(x - text.size.width / 2f, area.bottom + 4.dp.toPx()))
+    }
+    for (tick in yTicks) {
+        val y = geometry.py(tick.value)
+        drawLine(grid, Offset(area.left, y), Offset(area.right, y), hairline)
+        val text = measurer.measure(tick.label, style)
+        drawText(text, topLeft = Offset(area.left - text.size.width - 6.dp.toPx(), y - text.size.height / 2f))
+    }
+    if (view.y.start < 0 && view.y.endInclusive > 0 && figure.y.type == PlotAxisType.Linear) {
+        val y = geometry.py(0.0)
+        drawLine(axisText.copy(alpha = 0.6f), Offset(area.left, y), Offset(area.right, y), hairline * 1.5f)
+    }
+    figure.x.title?.let { title ->
+        val text = measurer.measure(title, style.copy(color = axisText))
+        drawText(text, topLeft = Offset(area.center.x - text.size.width / 2f, size.height - text.size.height))
+    }
+    figure.y.title?.let { title ->
+        val text = measurer.measure(title, style.copy(color = axisText))
+        rotate(-90f, Offset(text.size.height / 2f, area.center.y)) {
+            drawText(text, topLeft = Offset(text.size.height / 2f - text.size.width / 2f, area.center.y - text.size.height / 2f))
+        }
+    }
+
+    clipRect(area.left, area.top, area.right, area.bottom) {
+        var previous: LineTrace? = null
+        figure.traces.forEachIndexed { index, trace ->
+            if (index in hidden) {
+                if (trace is LineTrace) previous = trace
+                return@forEachIndexed
+            }
+            when (trace) {
+                is HeatmapTrace -> drawHeatmap(trace, geometry, heatBitmaps)
+                is BarTrace -> for (i in trace.start.indices) {
+                    if (trace.low[i].isNaN()) continue
+                    val color = Color(trace.pointColors?.getOrNull(i) ?: trace.color)
+                    val rect = if (trace.horizontal) {
+                        Rect(geometry.px(trace.low[i]), geometry.py(trace.end[i]), geometry.px(trace.high[i]), geometry.py(trace.start[i]))
+                    } else {
+                        Rect(geometry.px(trace.start[i]), geometry.py(trace.high[i]), geometry.px(trace.end[i]), geometry.py(trace.low[i]))
+                    }
+                    drawRect(color, Offset(min(rect.left, rect.right), min(rect.top, rect.bottom)), Size(abs(rect.width), abs(rect.height)))
+                }
+                is BoxTrace -> drawBoxes(trace, geometry)
+                is LineTrace -> {
+                    drawLineTrace(trace, previous, geometry)
+                    previous = trace
+                }
+                is PieTrace -> Unit
+            }
+        }
+    }
+    heatmap?.let { drawColorBar(it, area, measurer, style) }
+}
+
+private fun DrawScope.drawLineTrace(trace: LineTrace, previous: LineTrace?, g: PlotGeometry) {
+    val n = trace.xs.size
+    val color = Color(trace.color)
+    if (trace.fill != PlotFill.None) {
+        val path = Path()
+        var started = false
+        for (i in 0 until n) {
+            if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
+            if (!started) path.moveTo(g.px(trace.xs[i]), g.py(trace.ys[i])) else path.lineTo(g.px(trace.xs[i]), g.py(trace.ys[i]))
+            started = true
+        }
+        if (started) {
+            val below = if (trace.fill == PlotFill.ToNextY) previous else null
+            if (below != null) {
+                for (i in below.xs.indices.reversed()) if (!below.ys[i].isNaN()) path.lineTo(g.px(below.xs[i]), g.py(below.ys[i]))
+            } else {
+                val lastX = trace.xs.indices.last { !trace.ys[it].isNaN() }
+                val firstX = trace.xs.indices.first { !trace.ys[it].isNaN() }
+                path.lineTo(g.px(trace.xs[lastX]), g.py(0.0))
+                path.lineTo(g.px(trace.xs[firstX]), g.py(0.0))
+            }
+            path.close()
+            drawPath(path, Color(trace.fillColor))
+        }
+    }
+    if (trace.lines && n > 1) {
+        val path = linePath(trace, g)
+        val effect = if (trace.dashed) PathEffect.dashPathEffect(floatArrayOf(8.dp.toPx(), 5.dp.toPx())) else null
+        drawPath(path, color, style = Stroke(width = trace.lineWidth.dp.toPx() * 0.75f, pathEffect = effect, cap = StrokeCap.Round))
+    }
+    if (trace.markers) {
+        val diameter = trace.markerSize.dp.toPx() * 0.75f
+        val radius = diameter / 2
+        val colors = trace.pointColors
+        if (colors == null) {
+            val points = ArrayList<Offset>(min(n, 20_000))
+            for (i in 0 until n) {
+                if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
+                val p = Offset(g.px(trace.xs[i]), g.py(trace.ys[i]))
+                if (p.x in g.area.left - radius..g.area.right + radius && p.y in g.area.top - radius..g.area.bottom + radius) points += p
+            }
+            drawPoints(points, PointMode.Points, color, strokeWidth = diameter, cap = StrokeCap.Round)
+        } else {
+            for (i in 0 until n) {
+                if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
+                val p = Offset(g.px(trace.xs[i]), g.py(trace.ys[i]))
+                if (p.x in g.area.left - radius..g.area.right + radius && p.y in g.area.top - radius..g.area.bottom + radius) drawCircle(Color(colors[i]), radius, p)
+            }
+        }
+    }
+}
+
+/**
+ * The line through [trace]'s points; a sorted line with more points than pixels keeps each pixel column's first,
+ * lowest, highest and last point, which draws the same.
+ */
+private fun linePath(trace: LineTrace, g: PlotGeometry): Path {
+    val path = Path()
+    val n = trace.xs.size
+    var pen = false
+    fun to(x: Float, y: Float) {
+        if (pen) path.lineTo(x, y) else path.moveTo(x, y)
+        pen = true
+    }
+    if (!trace.sortedX || n < g.area.width * 4) {
+        for (i in 0 until n) {
+            if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) {
+                pen = false
+                continue
+            }
+            to(g.px(trace.xs[i]), g.py(trace.ys[i]))
+        }
+        return path
+    }
+    var column = Int.MIN_VALUE
+    var firstY = 0f
+    var lowY = 0f
+    var highY = 0f
+    var lastY = 0f
+    var columnX = 0f
+    fun flush() {
+        if (column == Int.MIN_VALUE) return
+        to(columnX, firstY)
+        to(columnX, lowY)
+        to(columnX, highY)
+        to(columnX, lastY)
+    }
+    // Only the visible stretch, plus one point either side to carry the line to the edge.
+    val from = (lowerBound(trace.xs, g.x.start) - 1).coerceAtLeast(0)
+    val to = (lowerBound(trace.xs, g.x.endInclusive) + 1).coerceAtMost(n)
+    for (i in from until to) {
+        if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) {
+            flush()
+            column = Int.MIN_VALUE
+            pen = false
+            continue
+        }
+        val x = g.px(trace.xs[i])
+        val y = g.py(trace.ys[i])
+        val c = x.toInt()
+        if (c != column) {
+            flush()
+            column = c
+            columnX = x
+            firstY = y
+            lowY = y
+            highY = y
+        } else {
+            lowY = max(lowY, y)
+            highY = min(highY, y)
+        }
+        lastY = y
+    }
+    flush()
+    return path
+}
+
+private fun lowerBound(sorted: DoubleArray, value: Double): Int {
+    var lo = 0
+    var hi = sorted.size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (sorted[mid] < value || sorted[mid].isNaN()) lo = mid + 1 else hi = mid
+    }
+    return lo
+}
+
+private fun DrawScope.drawBoxes(trace: BoxTrace, g: PlotGeometry) {
+    val color = Color(trace.color)
+    val stroke = 1.5.dp.toPx()
+    for (box in trace.boxes) {
+        val centre = box.position + trace.offset
+        val l = g.px(centre - trace.halfWidth)
+        val r = g.px(centre + trace.halfWidth)
+        val mid = g.px(centre)
+        val top = g.py(box.q3)
+        val bottom = g.py(box.q1)
+        drawRect(color.copy(alpha = 0.35f), Offset(min(l, r), min(top, bottom)), Size(abs(r - l), abs(bottom - top)))
+        drawRect(color, Offset(min(l, r), min(top, bottom)), Size(abs(r - l), abs(bottom - top)), style = Stroke(stroke))
+        drawLine(color, Offset(l, g.py(box.median)), Offset(r, g.py(box.median)), stroke * 1.4f)
+        val capL = g.px(centre - trace.halfWidth / 2)
+        val capR = g.px(centre + trace.halfWidth / 2)
+        drawLine(color, Offset(mid, top), Offset(mid, g.py(box.max)), stroke)
+        drawLine(color, Offset(mid, bottom), Offset(mid, g.py(box.min)), stroke)
+        drawLine(color, Offset(capL, g.py(box.max)), Offset(capR, g.py(box.max)), stroke)
+        drawLine(color, Offset(capL, g.py(box.min)), Offset(capR, g.py(box.min)), stroke)
+        for (outlier in box.outliers) drawCircle(color, 3.dp.toPx(), Offset(mid, g.py(outlier)), style = Stroke(stroke))
+    }
+}
+
+private fun DrawScope.drawHeatmap(trace: HeatmapTrace, g: PlotGeometry, cache: HashMap<Pair<Boolean, Boolean>, ImageBitmap>) {
+    val x0 = g.px(trace.xEdges.first())
+    val x1 = g.px(trace.xEdges.last())
+    val y0 = g.py(trace.yEdges.first())
+    val y1 = g.py(trace.yEdges.last())
+    val uniform = uniform(trace.xEdges) && uniform(trace.yEdges)
+    if (!uniform) {
+        val span = trace.zMax - trace.zMin
+        for (r in trace.z.indices) for (c in trace.z[r].indices) {
+            val v = trace.z[r][c]
+            if (v.isNaN()) continue
+            val a = Offset(g.px(trace.xEdges[c]), g.py(trace.yEdges[r]))
+            val b = Offset(g.px(trace.xEdges[c + 1]), g.py(trace.yEdges[r + 1]))
+            drawRect(Color(trace.scale.at(if (span == 0.0) 0.5 else (v - trace.zMin) / span)), Offset(min(a.x, b.x), min(a.y, b.y)), Size(abs(b.x - a.x) + 0.5f, abs(b.y - a.y) + 0.5f))
+        }
+        return
+    }
+    // One pixel per cell, scaled up unfiltered: a 1000 x 1000 image is one draw.
+    val flipX = x0 > x1
+    val flipY = y0 < y1
+    val image = cache.getOrPut(flipX to flipY) {
+        val rows = trace.z.size
+        val columns = trace.z.firstOrNull()?.size ?: 0
+        val span = trace.zMax - trace.zMin
+        val pixels = IntArray(rows * columns) { p ->
+            val row = p / columns
+            val column = p % columns
+            val v = trace.z[if (flipY) rows - 1 - row else row][if (flipX) columns - 1 - column else column]
+            if (v.isNaN()) 0 else trace.scale.at(if (span == 0.0) 0.5 else (v - trace.zMin) / span)
+        }
+        Bitmap.createBitmap(pixels, columns, rows, Bitmap.Config.ARGB_8888).asImageBitmap()
+    }
+    drawImage(
+        image,
+        dstOffset = IntOffset(min(x0, x1).roundToInt(), min(y0, y1).roundToInt()),
+        dstSize = IntSize(abs(x1 - x0).roundToInt().coerceAtLeast(1), abs(y1 - y0).roundToInt().coerceAtLeast(1)),
+        filterQuality = FilterQuality.None,
+    )
+}
+
+private fun uniform(edges: DoubleArray): Boolean {
+    if (edges.size < 3) return true
+    val step = edges[1] - edges[0]
+    return (1 until edges.size).all { abs(edges[it] - edges[it - 1] - step) <= abs(step) * 1e-6 }
+}
+
+private fun DrawScope.drawColorBar(trace: HeatmapTrace, area: Rect, measurer: TextMeasurer, style: TextStyle) {
+    val barLeft = area.right + 12.dp.toPx()
+    val barWidth = 12.dp.toPx()
+    val steps = 64
+    val h = area.height / steps
+    for (i in 0 until steps) drawRect(Color(trace.scale.at(1 - (i + 0.5) / steps)), Offset(barLeft, area.top + i * h), Size(barWidth, h + 0.5f))
+    val axis = PlotAxis(PlotAxisType.Linear, null, emptyList(), null, false)
+    for (tick in plotTicks(axis, trace.zMin, trace.zMax, area.height, 48.dp.toPx())) {
+        val y = area.bottom - ((tick.value - trace.zMin) / (trace.zMax - trace.zMin) * area.height).toFloat()
+        val text = measurer.measure(tick.label, style)
+        drawText(text, topLeft = Offset(barLeft + barWidth + 4.dp.toPx(), y - text.size.height / 2f))
+    }
+}
+
+/** Plotly's default pie: largest slice first, counter-clockwise from twelve o'clock. */
+internal fun pieSlices(pie: PieTrace, hidden: Set<Int>): List<Triple<Int, Float, Float>> {
+    val order = pie.values.indices.filter { it !in hidden && pie.values[it] > 0 }.sortedByDescending { pie.values[it] }
+    val total = order.sumOf { pie.values[it] }
+    if (total <= 0) return emptyList()
+    var angle = -90f
+    return order.map { i ->
+        val sweep = (pie.values[i] / total * 360).toFloat()
+        Triple(i, angle - sweep, sweep).also { angle -= sweep }
+    }
+}
+
+private fun DrawScope.drawPie(pie: PieTrace, hidden: Set<Int>, g: PlotGeometry, measurer: TextMeasurer, style: TextStyle) {
+    val radius = min(size.width, size.height) / 2 - 8.dp.toPx()
+    if (radius <= 0) return
+    val centre = Offset(size.width / 2, size.height / 2)
+    g.area = Rect(centre.x - radius, centre.y - radius, centre.x + radius, centre.y + radius)
+    val total = pie.values.indices.filter { it !in hidden && pie.values[it] > 0 }.sumOf { pie.values[it] }
+    val ring = radius * (1 - pie.hole)
+    for ((i, start, sweep) in pieSlices(pie, hidden)) {
+        val r = radius - ring / 2
+        drawArc(Color(pie.colors[i]), start, sweep, false, Offset(centre.x - r, centre.y - r), Size(r * 2, r * 2), style = Stroke(ring))
+        if (sweep > 14) {
+            val mid = Math.toRadians((start + sweep / 2).toDouble())
+            val label = measurer.measure(formatNumber(pie.values[i] / total * 100, 0.1) + "%", style.copy(color = Color.White))
+            val at = Offset(centre.x + (r * kotlin.math.cos(mid)).toFloat(), centre.y + (r * kotlin.math.sin(mid)).toFloat())
+            drawText(label, topLeft = at - Offset(label.size.width / 2f, label.size.height / 2f))
+        }
+    }
+}
+
+private fun DrawScope.drawTooltip(hover: PlotHover, measurer: TextMeasurer, style: TextStyle, background: Color, border: Color) {
+    val text = measurer.measure(hover.lines.joinToString("\n"), style)
+    val pad = 6.dp.toPx()
+    val w = text.size.width + pad * 2 + 10.dp.toPx()
+    val h = text.size.height + pad * 2
+    var x = hover.at.x + 10.dp.toPx()
+    var y = hover.at.y - h - 6.dp.toPx()
+    if (x + w > size.width) x = hover.at.x - w - 10.dp.toPx()
+    if (x < 0) x = 0f
+    if (y < 0) y = hover.at.y + 10.dp.toPx()
+    drawCircle(Color(hover.color), 4.dp.toPx(), hover.at)
+    drawRoundRect(background, Offset(x, y), Size(w, h), CornerRadius(4.dp.toPx()))
+    drawRoundRect(border, Offset(x, y), Size(w, h), CornerRadius(4.dp.toPx()), style = Stroke(1.dp.toPx()))
+    drawRect(Color(hover.color), Offset(x + pad, y + pad), Size(4.dp.toPx(), text.size.height.toFloat()))
+    drawText(text, topLeft = Offset(x + pad + 10.dp.toPx(), y + pad))
+}
+
+// Hit testing -----------------------------------------------------------------------------------------------------
+
+private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: Offset, radius: Float): PlotHover? {
+    figure.pie?.let { pie ->
+        val centre = g.area.center
+        val r = g.area.width / 2
+        val d = hypot(at.x - centre.x, at.y - centre.y)
+        if (d > r || d < r * pie.hole) return null
+        var angle = Math.toDegrees(atan2((at.y - centre.y).toDouble(), (at.x - centre.x).toDouble())).toFloat()
+        val total = pie.values.indices.filter { it !in hidden && pie.values[it] > 0 }.sumOf { pie.values[it] }
+        for ((i, start, sweep) in pieSlices(pie, hidden)) {
+            // Slices run from start to start + sweep; bring the angle into that turn.
+            while (angle < start) angle += 360
+            while (angle > start + 360) angle -= 360
+            if (angle <= start + sweep) {
+                return PlotHover(at, pie.colors[i], listOf(pie.labels[i], formatNumber(pie.values[i], 0.0), formatNumber(pie.values[i] / total * 100, 0.1) + "%"))
+            }
+        }
+        return null
+    }
+    if (!g.area.contains(at)) return null
+    var best: PlotHover? = null
+    var bestDistance = Float.MAX_VALUE
+    fun named(trace: PlotTrace, lines: List<String>) = if (trace.name.isNotEmpty() && figure.traces.size > 1) listOf(trace.name) + lines else lines
+    figure.traces.forEachIndexed { index, trace ->
+        if (index in hidden) return@forEachIndexed
+        when (trace) {
+            is LineTrace -> for (i in trace.xs.indices) {
+                if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
+                val p = Offset(g.px(trace.xs[i]), g.py(trace.ys[i]))
+                // Lines answer to the x under the finger, as Plotly's "x" hover does; markers alone to the nearest point.
+                val d = if (trace.lines && !trace.markers) abs(p.x - at.x) + abs(p.y - at.y) * 0.25f else hypot(p.x - at.x, p.y - at.y)
+                if (d < bestDistance && d < radius * 2) {
+                    bestDistance = d
+                    val lines = mutableListOf("${figure.x.label(trace.xs[i])}, ${figure.y.label(trace.ys[i])}")
+                    trace.hoverText?.getOrNull(i)?.let { lines += plainPlotText(it) }
+                    best = PlotHover(p, trace.pointColors?.getOrNull(i) ?: trace.color, named(trace, lines))
+                }
+            }
+            is BarTrace -> for (i in trace.start.indices) {
+                if (trace.low[i].isNaN()) continue
+                val rect = if (trace.horizontal) Rect(g.px(trace.low[i]), g.py(trace.end[i]), g.px(trace.high[i]), g.py(trace.start[i]))
+                else Rect(g.px(trace.start[i]), g.py(trace.high[i]), g.px(trace.end[i]), g.py(trace.low[i]))
+                val normal = Rect(min(rect.left, rect.right), min(rect.top, rect.bottom), max(rect.left, rect.right), max(rect.top, rect.bottom))
+                if (normal.inflate(2f).contains(at)) {
+                    val positionAxis = if (trace.horizontal) figure.y else figure.x
+                    val valueAxis = if (trace.horizontal) figure.x else figure.y
+                    val position = if (trace.binWidth > 0 && positionAxis.type != PlotAxisType.Category) {
+                        "${positionAxis.label(trace.positions[i] - trace.binWidth / 2)} – ${positionAxis.label(trace.positions[i] + trace.binWidth / 2)}"
+                    } else positionAxis.label(trace.positions[i])
+                    val lines = mutableListOf("$position: ${valueAxis.label(trace.values[i])}")
+                    trace.hoverText?.getOrNull(i)?.let { lines += plainPlotText(it) }
+                    best = PlotHover(Offset(normal.center.x, if (trace.horizontal) normal.center.y else normal.top), trace.pointColors?.getOrNull(i) ?: trace.color, named(trace, lines))
+                    bestDistance = 0f
+                }
+            }
+            is BoxTrace -> for (box in trace.boxes) {
+                val centre = g.px(box.position + trace.offset)
+                val half = abs(g.px(box.position + trace.offset + trace.halfWidth) - centre)
+                if (abs(at.x - centre) <= half && bestDistance > 0f) {
+                    val y = figure.y
+                    best = PlotHover(
+                        Offset(centre, g.py(box.median)), trace.color,
+                        named(trace, listOf("max ${y.label(box.max)}", "q3 ${y.label(box.q3)}", "median ${y.label(box.median)}", "q1 ${y.label(box.q1)}", "min ${y.label(box.min)}", "n = ${box.count}")),
+                    )
+                    bestDistance = 0f
+                }
+            }
+            is HeatmapTrace -> if (best == null) {
+                val x = g.dataX(at.x)
+                val y = g.dataY(at.y)
+                val c = (0 until trace.xEdges.size - 1).firstOrNull { x in min(trace.xEdges[it], trace.xEdges[it + 1])..max(trace.xEdges[it], trace.xEdges[it + 1]) }
+                val r = (0 until trace.yEdges.size - 1).firstOrNull { y in min(trace.yEdges[it], trace.yEdges[it + 1])..max(trace.yEdges[it], trace.yEdges[it + 1]) }
+                if (c != null && r != null) {
+                    val cx = (trace.xEdges[c] + trace.xEdges[c + 1]) / 2
+                    val cy = (trace.yEdges[r] + trace.yEdges[r + 1]) / 2
+                    val z = trace.z[r][c]
+                    best = PlotHover(at, if (z.isNaN()) trace.color else trace.scale.at((z - trace.zMin) / (trace.zMax - trace.zMin).takeIf { it != 0.0 }.let { it ?: 1.0 }),
+                        listOf("x ${figure.x.label(cx)}", "y ${figure.y.label(cy)}", "z ${if (z.isNaN()) "–" else formatNumber(z, 0.0)}"))
+                }
+            }
+            is PieTrace -> Unit
+        }
+    }
+    return best
+}
+

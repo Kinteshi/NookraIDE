@@ -1,0 +1,1 @@
+{"data":[{"domain":{"x":[0.0,1.0],"y":[0.0,1.0]},"hovertemplate":"day=%{label}<br>tip=%{value}<extra></extra>","labels":["Sat","Sun","Sat","Fri"],"legendgroup":"","name":"","showlegend":true,"values":{"dtype":"i1","bdata":"AQIDBA=="},"type":"pie"}],"layout":{"legend":{"tracegroupgap":0},"margin":{"t":60}}}

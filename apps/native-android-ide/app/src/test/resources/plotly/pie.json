@@ -1,0 +1,1 @@
+{"data":[{"domain":{"x":[0.0,1.0],"y":[0.0,1.0]},"hole":0.4,"hovertemplate":"label=%{label}<br>value=%{value}<extra></extra>","labels":["a","b"],"legendgroup":"","name":"","showlegend":true,"values":{"dtype":"i1","bdata":"AQM="},"type":"pie"}],"layout":{"legend":{"tracegroupgap":0},"margin":{"t":60}}}

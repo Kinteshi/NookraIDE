@@ -1,0 +1,194 @@
+package io.github.kinteshi.nookraide.workbench
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Figures from plotly.py 7.2 (`fig.to_json()`), in test resources under `plotly/`. */
+class PlotlyFigureTest {
+    private fun json(name: String): JsonObject =
+        JsonParser.parseString(javaClass.classLoader!!.getResourceAsStream("plotly/$name.json")!!.bufferedReader().readText()).asJsonObject
+
+    private fun figure(name: String): PlotFigure = plotlyFigure(json(name)).also { assertNotNull(name, it) }!!
+
+    @Test
+    fun leavesWhatItCannotDrawToPlotlyJs() {
+        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "bar_text", "error_bars", "violin", "bubble")) {
+            assertFalse(name, plotlyNativeSupported(json(name)))
+            assertNull(name, plotlyFigure(json(name)))
+        }
+        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "histogram", "histogram_cat", "dates", "heatmap", "box", "pie", "log", "float_f4")) {
+            assertTrue(name, plotlyNativeSupported(json(name)))
+        }
+    }
+
+    @Test
+    fun readsPlotlyPyTypedArraysAndTheTemplateColours() {
+        val line = figure("line").traces.single() as LineTrace
+        assertArrayEquals(doubleArrayOf(0.0, 1.0, 2.0, 3.0, 4.0), line.xs, 0.0)
+        assertArrayEquals(doubleArrayOf(0.0, 1.0, 4.0, 9.0, 16.0), line.ys, 0.0)
+        assertTrue(line.lines && !line.markers && line.sortedX)
+        assertEquals(0xFF636EFA.toInt(), line.color)
+        assertEquals("x", figure("line").x.title)
+
+        val points = figure("float_f4").traces.single() as LineTrace
+        assertArrayEquals(doubleArrayOf(0.5, 1.5), points.xs, 0.0)
+        assertArrayEquals(doubleArrayOf(-1.0, 2.0), points.ys, 0.0)
+        assertTrue(points.markers && !points.lines)
+    }
+
+    @Test
+    fun typesAxesAsPlotlyDoes() {
+        val dates = figure("dates")
+        assertEquals(PlotAxisType.Date, dates.x.type)
+        assertEquals(parsePlotDate("2024-01-02"), (dates.traces.single() as LineTrace).xs[1])
+        assertEquals(1_704_153_600_000.0, parsePlotDate("2024-01-02T00:00:00.000000")!!, 0.0)
+
+        val bars = figure("bar_h")
+        assertEquals(PlotAxisType.Linear, bars.x.type)
+        assertEquals(PlotAxisType.Category, bars.y.type)
+        assertEquals(listOf("u", "v"), bars.y.categories)
+
+        val log = figure("log")
+        assertEquals(PlotAxisType.Log, log.x.type)
+        assertArrayEquals(doubleArrayOf(0.0, 1.0, 2.0), (log.traces.single() as LineTrace).xs, 1e-12)
+        assertEquals("100", log.x.label(2.0))
+    }
+
+    @Test
+    fun placesGroupedAndStackedBars() {
+        val group = figure("bar_group").traces.map { it as BarTrace }
+        // Two traces share the 0.8-wide slot of each category: [-0.4, 0) and [0, 0.4).
+        assertEquals(-0.4, group[0].start[0], 1e-9)
+        assertEquals(0.0, group[0].end[0], 1e-9)
+        assertEquals(0.0, group[1].start[0], 1e-9)
+        assertEquals(1.4, group[1].end[1], 1e-9)
+        assertEquals(3.0, group[1].high[0], 0.0)
+
+        val stack = figure("bar_stack").traces.map { it as BarTrace }
+        assertEquals(1.0, stack[1].low[0], 0.0)
+        assertEquals(4.0, stack[1].high[0], 0.0)
+        assertEquals(6.0, stack[1].high[1], 0.0)
+        assertEquals(-0.4, stack[1].start[0], 1e-9)
+
+        val negative = figure("bar_category").traces.single() as BarTrace
+        assertEquals(-1.0, negative.low[2], 0.0)
+        assertEquals(0.0, negative.high[2], 0.0)
+        val (_, y) = figure("bar_category").autoRange(emptySet())
+        assertTrue(y.start < -1 && y.endInclusive > 4)
+    }
+
+    @Test
+    fun countsHistogramBins() {
+        val numeric = figure("histogram").traces.single() as BarTrace
+        assertEquals(numeric.values.sum(), 7.0, 0.0)
+        assertTrue(numeric.binWidth > 0)
+        // Bins touch: no gap unless the layout asks for one.
+        assertEquals(numeric.end[0], numeric.start[1], 1e-9)
+
+        val categories = figure("histogram_cat")
+        assertEquals(listOf("a", "b", "c"), categories.x.categories)
+        assertArrayEquals(doubleArrayOf(3.0, 1.0, 1.0), (categories.traces.single() as BarTrace).values, 0.0)
+    }
+
+    @Test
+    fun summarisesBoxesWithLinearQuartilesAndFences() {
+        val box = (figure("box").traces.single() as BoxTrace).boxes.single()
+        // plotly.js's quartiles (index p·n − ½): q3 5.5 puts the upper fence at 11.125, so 10 is a whisker, not an outlier.
+        assertEquals(1.75, box.q1, 0.0)
+        assertEquals(3.0, box.median, 0.0)
+        assertEquals(5.5, box.q3, 0.0)
+        assertEquals(1.0, box.min, 0.0)
+        assertEquals(10.0, box.max, 0.0)
+        assertEquals(0, box.outliers.size)
+        assertArrayEquals(doubleArrayOf(30.0), boxStats(0.0, doubleArrayOf(1.0, 2.0, 3.0, 4.0, 5.0, 30.0)).outliers, 0.0)
+    }
+
+    @Test
+    fun readsHeatmapsAndPies() {
+        val heat = figure("heatmap")
+        val trace = heat.traces.single() as HeatmapTrace
+        assertEquals(2, trace.z.size)
+        assertArrayEquals(doubleArrayOf(3.0, 4.0, 5.0), trace.z[1], 0.0)
+        assertArrayEquals(doubleArrayOf(-0.5, 0.5, 1.5, 2.5), trace.xEdges, 0.0)
+        assertTrue(heat.y.reversed)
+        assertEquals(0xFF0D0887.toInt(), trace.scale.at(0.0))
+        assertEquals(0xFFF0F921.toInt(), trace.scale.at(1.0))
+
+        val pie = figure("pie").pie!!
+        assertEquals(listOf("a", "b"), pie.labels)
+        assertEquals(0.4f, pie.hole, 0f)
+        // The larger slice first, counter-clockwise from twelve o'clock.
+        val slices = pieSlices(pie, emptySet())
+        assertEquals(1, slices[0].first)
+        assertEquals(-90f - 270f, slices[0].second, 1e-3f)
+        assertEquals(1, pieSlices(pie, setOf(1)).size)
+    }
+
+    @Test
+    fun keepsLegendAndHiddenTracesOutOfAutorange() {
+        val groups = figure("scatter_groups")
+        assertTrue(groups.showLegend)
+        assertEquals(listOf("x", "y"), groups.traces.map { it.name })
+        val all = groups.autoRange(emptySet()).second
+        val first = groups.autoRange(setOf(1)).second
+        assertTrue(all.start < 1.0 && first.start > 1.0)
+    }
+
+    @Test
+    fun followsPlotlyWhereTheReviewFoundGaps() {
+        // A pie sums the rows of each label.
+        val pie = figure("pie_rows").pie!!
+        assertEquals(listOf("Sat", "Sun", "Fri"), pie.labels)
+        assertArrayEquals(doubleArrayOf(4.0, 2.0, 4.0), pie.values, 0.0)
+
+        // Hiding the lower series re-stacks the one above from zero.
+        val stack = figure("bar_stack")
+        stack.arrange(setOf(0))
+        assertEquals(0.0, (stack.traces[1] as BarTrace).low[0], 0.0)
+
+        // Boxes five years apart are sized to that gap, not to a category's.
+        val years = (figure("box_years").traces.single() as BoxTrace)
+        assertTrue(years.halfWidth > 1.0)
+
+        // Markers at zero keep a margin below them; bars don't.
+        val points = plotlyFigure(JsonParser.parseString("""{"data":[{"type":"scatter","mode":"markers","x":[1,2],"y":[0,5]}]}""").asJsonObject)!!
+        assertTrue(points.autoRange(emptySet()).second.start < 0)
+        assertEquals(0.0, figure("bar_stack").autoRange(emptySet()).second.start, 0.0)
+
+        // Dates beyond java.time's range label as nothing instead of throwing mid-draw.
+        assertEquals("", formatDate(1e20, 86_400_000.0))
+        val dates = PlotAxis(PlotAxisType.Date, null, emptyList(), null, false)
+        assertTrue(plotTicks(dates, -1e20, 1e20, 400f, 90f).isEmpty())
+    }
+
+    @Test
+    fun picksTicksAndLabels() {
+        val linear = PlotAxis(PlotAxisType.Linear, null, emptyList(), null, false)
+        assertEquals(listOf("0", "0.5", "1", "1.5", "2"), plotTicks(linear, 0.0, 2.0, 400f, 90f).map { it.label })
+        assertEquals(listOf("0", "20k", "40k"), plotTicks(linear, 0.0, 45_000.0, 300f, 90f).map { it.label })
+        val dates = PlotAxis(PlotAxisType.Date, null, emptyList(), null, false)
+        val year = plotTicks(dates, parsePlotDate("2024-01-01")!!, parsePlotDate("2024-12-31")!!, 400f, 90f)
+        assertTrue(year.size in 2..6 && year.all { it.label.endsWith("2024") })
+        val categories = PlotAxis(PlotAxisType.Category, null, (0 until 30).map { "c$it" }, null, false)
+        assertTrue(plotTicks(categories, -0.5, 29.5, 300f, 90f).size <= 4)
+        assertEquals("3.1416", formatNumber(Math.PI, 0.0))
+        assertEquals("1.2M", formatNumber(1_200_000.0, 0.0))
+    }
+
+    @Test
+    fun parsesCssColours() {
+        assertEquals(0xFFFF0000.toInt(), parsePlotColor("#f00"))
+        assertEquals(0xFF636EFA.toInt(), parsePlotColor("#636EFA"))
+        assertEquals(0x7F102030, parsePlotColor("rgba(16, 32, 48, 0.5)"))
+        assertEquals(0xFF4169E1.toInt(), parsePlotColor("RoyalBlue"))
+        assertNull(parsePlotColor("not-a-colour"))
+        assertEquals("a\nb & c", plainPlotText("<b>a</b><br>b &amp; c"))
+    }
+}

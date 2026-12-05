@@ -129,8 +129,10 @@ data class WorkbenchSettings(
     val notebookCopilot: Boolean = true,
     /** `avf.notebook.languageServer`: problems, hover and go to definition in code cells, from the Python language server. */
     val notebookLanguageServer: Boolean = true,
-    /** Draw Plotly figures; needs plotly.js from cdn.plot.ly the first time. */
+    /** Draw Plotly figures. */
     val renderPlotly: Boolean = true,
+    /** `avf.notebook.plotlyRenderer`: `native` draws the figures it can in Compose; `webview` always uses plotly.js (from cdn.plot.ly). */
+    val nativePlotly: Boolean = true,
     /** ipywidgets drawn live (sliders, dropdowns, interact()); off shows their text form. */
     val liveWidgets: Boolean = true,
     /** `text/latex` outputs (SymPy, IPython's Math) drawn with KaTeX; needs it from jsDelivr the first time. */
@@ -296,6 +298,7 @@ data class WorkbenchSettings(
         const val USE_TAB_STOPS = "editor.useTabStops"
         const val NOTEBOOK_COPILOT = "avf.copilot.notebooks"
         const val RENDER_PLOTLY = "avf.notebook.plotly"
+        const val PLOTLY_RENDERER = "avf.notebook.plotlyRenderer"
         const val LIVE_WIDGETS = "avf.notebook.widgets"
         const val RENDER_LATEX = "avf.notebook.latex"
         const val KEY_BAR = "avf.keyBar.enabled"
@@ -447,6 +450,7 @@ data class WorkbenchSettings(
                 notebookCopilot = bool(NOTEBOOK_COPILOT, defaults.notebookCopilot),
                 notebookLanguageServer = bool(NOTEBOOK_LANGUAGE_SERVER, defaults.notebookLanguageServer),
                 renderPlotly = bool(RENDER_PLOTLY, defaults.renderPlotly),
+                nativePlotly = string(PLOTLY_RENDERER)?.let { it != "webview" } ?: defaults.nativePlotly,
                 liveWidgets = bool(LIVE_WIDGETS, defaults.liveWidgets),
                 renderLatex = bool(RENDER_LATEX, defaults.renderLatex),
                 keyBar = bool(KEY_BAR, defaults.keyBar),
