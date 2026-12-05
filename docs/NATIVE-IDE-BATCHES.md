@@ -3617,6 +3617,34 @@ Both paths feed the same Aardink semantic overlay; syntax highlighting continues
 * **Tablet:** a throwaway range-only server received requests for lines 0–30 initially and 77–108 after scrolling
   (zero-based), and no full-file request.
 
+## 97. Plotly sample and renderer comparison (A22; 12-05; done, checked on the tablet)
+
+The user asked for a tablet-ready sample and said, “Please do A22.”
+
+* **Sample:** [samples/native-plotly-rendering.ipynb](../samples/native-plotly-rendering.ipynb) contains saved outputs
+  for a 12,000-point line, 2,600-point scatter, 64-category bar chart, 44×44 heatmap and pie chart. They open without
+  starting a kernel. [samples/README.md](../samples/README.md) explains how to switch renderers.
+* **Tablet:** copied the notebook to `~/Projects/nookra-plotly-a22-20261205`. Nookra IDE Dev remains paired and
+  connected to the guest with the notebook open; the first output was restored to native rendering. The workspace
+  contains only the requested notebook. Staged scripts, the one-time pairing code, load markers and screenshots were
+  removed; the saved connection was intentionally kept.
+* **Renderer comparison:** reset `gfxinfo` before each run, then used the same four 600 ms vertical swipes on the
+  12,000-point line, first native and then plotly.js. One `yes` CPU-load worker was verified from the guest terminal
+  before and after the pair; no other worker was present. Native: 994 frames, 1 janky (0.10%), p50 10 ms, p90
+  12 ms, p95 12 ms, p99 21 ms. Plotly.js: 1,088 frames, 1 janky (0.09%), p50 10 ms, p90 12 ms, p95 13 ms,
+  p99 20 ms.
+* **Memory and conclusion:** PSS was 290,015 KB native and 314,733 KB plotly.js (24,718 KB more for plotly.js).
+  In this short paired run, frame times were effectively close and the WebView used more memory. This is one
+  measurement on one device under one bounded load, not evidence of a general performance difference. The worker
+  was stopped and verified absent; the first output was restored to native rendering.
+* **Found and fixed:** an earlier 120-second worker was still active alongside the 240-second worker. Stopped the
+  older process by its exact PID, verified one worker before and after the pair, then stopped the remaining worker.
+* **Left / not done:** this does not establish performance across sessions or devices. A21's physical S Pen handwriting
+  check remains open.
+* **Checks:** notebook JSON parsed (6 cells, 5 saved figures); app tests 477 (475 passed, 2 skipped) and
+  `assembleDebug` succeeded; daemon/protocol tests 156 passed; Clippy completed with four pre-existing warnings.
+  Temporary screenshots and the UI dump were removed.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3646,7 +3674,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | | G11 | – | ? | Copilot exits after a daemon restart (watching) |
 | **12. From the Aardink 0.12 review** (12-05) | G42 | Done in 95 | M | The Git diff dialog uses Aardink, with responsive layout, F7 navigation and original Git hunk actions |
 | | G43 | Done in 96 | M | Visible-first semantic colours using LSP `semanticTokens/range`, with a full-file path for full-only servers |
-| **13. Fewer WebViews** (user, 12-05) | G44 | done (92) | L | Plotly figures drawn natively; plotly.js stays for what isn't drawn natively. Tablet check is A22 |
+| **13. Fewer WebViews** (user, 12-05) | G44 | done (92) | L | Plotly figures drawn natively; plotly.js stays for what isn't drawn natively. Tablet check completed in batch 97 (A22) |
 | | G46 | Done in 94 | S–M | Native Plotly charts open full screen in the plot viewer and export as PNG |
 | | G45 | Done in 94 | S–M | Plain Markdown file preview uses the cells' native renderer; HTML fallback remains |
 | | G41 | Done in 76 | S | **Zero-download syntax highlighting via `com.aardarch:aardink-languages:0.10.0`** (user, 11-17). Done in batch 76 (with stability pass): wired `BuiltInLanguages` (20 languages, `PlainText` excluded) ahead of `tm4e` + Open VSX Grammar Packs (with `languagePackOffer` quiet for built-in files and `(built in)` noted in the pack picker), added `BuiltInSemanticTokenizer` (`lastRawResult` `ScanCache` preservation) while keeping `LanguageConfiguration` (`A14`) disabled, keyed Markdown side-preview editors by path, and mapped `SyntaxPalette` (`classic` / `materialYou`), `HighContrast` font styles, and `EditorThemeParser.fromJson` (imported JSON themes) onto Aardink `TokenType` entries |
@@ -3710,7 +3738,7 @@ A2, A3, A4, A8, A16, A17 and A19 were done in batches 47–54, and A5's checks i
 | **E. After sora is out** | – | – | – | A20 done in batch 59: notebook cells in Aardink (`avf.notebook.cellEditor`, the text field kept as a choice); the hover card and find's matches in them in batch 60 |
 | **D. Each release** | A12 | habit | S per release | Review each Aardink release against the plan and these lists, bump the pin, recheck (plan, "Release reviews"); with A19, check its reflection still works. Last: 0.12.1 in batch 90 |
 | | A21 | Partial (93) | S, the tablet | Goldens, Git change lane, fast swipe (#56) and the A19 hover card passed. Remaining: physical S Pen handwriting |
-| | A22 | Partial (93) | S, the tablet | Chart pinch/reset, plot-heavy scrolling and a large file during host terminal streaming passed. Remaining: native versus plotly.js frame times and concurrent load in the tablet guest |
+| | A22 | Done in 97 | S, the tablet | Chart pinch/reset, plot-heavy scrolling and large-file responsiveness passed. A paired single-worker comparison recorded 994 native and 1,088 plotly.js frames (p95 12 vs 13 ms); PSS was 290,015 vs 314,733 KB. One short run is indicative, not a general performance claim |
 
 Why these groups:
 * A: A7 is the first day of A5's daily use, and A6 follows the period the user picks. The general backlog's group 1 starts
