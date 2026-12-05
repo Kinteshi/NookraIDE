@@ -4,13 +4,19 @@ Last updated: 2026-12-05 (UTC). Read this first when resuming. The batch plan an
 [NATIVE-ANDROID-IDE-SPEC.md](NATIVE-ANDROID-IDE-SPEC.md) under "Scope reset (2026-10-23)". How work is done here (Material You,
 the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONTRIBUTING.md). For agents: how to work with the maintainer, the device's hard rules and the lessons so far are in [AGENT-GUIDE.md](AGENT-GUIDE.md).
 
-## Current state (2026-11-22)
+## Current state (2026-12-05)
 
 * **Rebrand and publication:** Nookra IDE replaces QuireCode, with the Collected fragments icon. Batch 87 changed the
   app ID, daemon command and configuration path. The sanitized `Kinteshi/NookraIDE` repository is public; the
   `Kinteshi/NookraIDE-private-archive` remains private. The new app is a separate Android installation; its old private
   data does not transfer automatically. The maintainer confirmed trademark clearance on 11-22.
-* **Progress:** batches 1–92 are recorded complete (41 was exploration with no app change); **batch 82** (`G9` accessibility + `G10` automated on-device goldens), **batch 83** (`G8` binary buffers, media, pickers, `Play`, third-party `html-manager`/`anywidget`, saved `metadata.widgets`), **batch 84** (`G1` + `G2` post-flip performance pass: `225.8–236.7 MB` PSS, `11.4 ms` median / `13.0 ms` p95 injected key-to-frame), and **batch 85** (`G12` Antigravity CLI v1.5.12 replacing Gemini CLI, `G16` AVF `pm grant` + `VirtualMachineManager` runtime probe passing on `SM-X930`, and `G18` dropped) were unit-tested and checked on the tablet. **Batches 86–88** completed the full rebrand and public-source/release-readiness pass. **Batch 89** migrated the tablet guest, restored pairing and revalidated all five accessibility/golden scenarios. **Batch 90** moved to Aardink 0.12.1 with the Git change lane, **batch 91** was a stability and performance pass, and **batch 92** draws Plotly figures natively (G44); their tablet checks are A21 and A22.
+* **Progress:** **batches 90–92** moved to Aardink 0.12.1 with the Git change lane, improved transport and notebook image
+  responsiveness, and added native Plotly charts. **Batch 93** rechecked Compose 1.13 on the tablet: all five golden
+  and accessibility scenarios passed. Remaining physical or guest-specific checks are tracked under A21 and A22.
+  **Batch 94** added native Markdown file previews and full-screen native Plotly with PNG export; **batch 95** moved
+  the single-file Git diff dialog to Aardink; **batch 96** requests visible semantic tokens from servers with range support.
+  The tablet's Dev app passed the Markdown routing, PNG sharing, Git hunk navigation and staging, range-only LSP,
+  and A19 hover checks using a disposable host daemon. The Linux guest was not used.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was
@@ -43,7 +49,12 @@ cargo test -p avf-daemon -p avf-protocol
 PATH=$HOME/.cargo/bin:$PATH cargo zigbuild --release -p avf-daemon --target aarch64-unknown-linux-gnu.2.28
 ```
 
-At last code run (batch 92): 470 app unit tests (468 passed and 2 opt-in live-host/device tests skipped when unset), 156 daemon/protocol tests, `assembleDebug`, and clippy (four pre-existing warnings); release assemble and ARM64 `zigbuild` last ran in batch 88. The batch 89 device run passed all five accessibility/golden scenarios on `SM-X930` with zero unlabeled clickables; the largest mean delta was `0.08` and the largest max delta was `11`. CI passed on `96c7950` (run 45084584532); both the signed release dry run (45085352367) and tag-triggered release workflow (45086131354) passed. Batch 85's other live device checks remain historical.
+At last code run (batch 96): 477 app unit tests (475 passed and 2 opt-in live-host/device tests skipped when unset),
+156 daemon/protocol tests, `assembleDebug`, and Clippy (four pre-existing warnings). Release assemble and ARM64
+`zigbuild` last ran in batch 88. Batch 93 passed all five accessibility/golden scenarios on `SM-X930` with zero unlabeled
+clickables; the largest mean delta was `0.08` and the largest max delta was `11`. CI passed on `958917b` (run
+45087494277); the later local commits have no matching GitHub Actions run. Both the signed release dry run (45085352367)
+and tag-triggered release workflow (45086131354) passed on `96c7950`.
 
 ## Reference tablet (Galaxy Tab S11 Ultra, SM-X930)
 

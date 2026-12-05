@@ -162,6 +162,10 @@ the user the full backlog and what changed in coverage.
 | 0.9.0 (phase 3 on it) | 11-08, batch 46 | Found requests 8 to 10 (completion list with a hardware keyboard, `LanguageConfiguration` on Android, type-over). |
 | 0.9.0 | 11-08, batch 45 | Requests 3 and 4 delivered; phase 3 smaller, phase 5 unblocked but for two overlays; request 1 narrowed. Our tokenizer broke the new rule for an empty `previousTokens` (fixed). No source change needed. Samsung keyboard issue and gesture hitch unchanged. |
 
+The 0.12.1 follow-ups passed all five Compose golden scenarios and the fast-swipe check in batch 93. Batch 95 uses
+`CodeDiffEditorLayout` for single-file Git changes. Batch 96 asks the LSP server for `semanticTokens/range` when
+available and feeds the results to Nookra's existing Aardink overlay; it does not depend on an Aardink-owned server.
+
 ## Size
 
 About 1.5-2 weeks of batches left after phase 2 (was 2-3 weeks for all of it); breakpoints and two overlays still depend on Aardink.

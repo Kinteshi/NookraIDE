@@ -3605,6 +3605,18 @@ Multi-file, binary and unsupported patches retain the unified patch view.
 * **Tablet:** F7 and Shift+F7 moved between two hunks. Stage applied just the selected hunk, verified against the
   fixture's Git index; the other hunk remained unstaged.
 
+## 96. Visible-first semantic highlighting (G43; 12-05; done)
+
+For language servers that advertise `textDocument/semanticTokens/range`, Nookra requests the current editor
+viewport, including from range-only servers. Scroll bursts are debounced; replies for an old document, edit,
+server or viewport are ignored. Servers that only implement `semanticTokens/full` keep full-file requests.
+Both paths feed the same Aardink semantic overlay; syntax highlighting continues even without semantic tokens.
+
+* **Tests:** `LanguageClientTest` checks advertised capabilities, request parameters and decoding of document-relative
+  tokens returned by a range request.
+* **Tablet:** a throwaway range-only server received requests for lines 0–30 initially and 77–108 after scrolling
+  (zero-based), and no full-file request.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3633,7 +3645,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | | G19 | – | Done in 81 | Debugger hover values while paused (`evaluate(context="hover")`) + Copilot partial accept word-by-word (`Ctrl+Right`) |
 | | G11 | – | ? | Copilot exits after a daemon restart (watching) |
 | **12. From the Aardink 0.12 review** (12-05) | G42 | Done in 95 | M | The Git diff dialog uses Aardink, with responsive layout, F7 navigation and original Git hunk actions |
-| | G43 | – | M | Semantic colours for the visible lines first, through `LanguageService.semanticTokens(range)` (`textDocument/semanticTokens/range`) |
+| | G43 | Done in 96 | M | Visible-first semantic colours using LSP `semanticTokens/range`, with a full-file path for full-only servers |
 | **13. Fewer WebViews** (user, 12-05) | G44 | done (92) | L | Plotly figures drawn natively; plotly.js stays for what isn't drawn natively. Tablet check is A22 |
 | | G46 | Done in 94 | S–M | Native Plotly charts open full screen in the plot viewer and export as PNG |
 | | G45 | Done in 94 | S–M | Plain Markdown file preview uses the cells' native renderer; HTML fallback remains |

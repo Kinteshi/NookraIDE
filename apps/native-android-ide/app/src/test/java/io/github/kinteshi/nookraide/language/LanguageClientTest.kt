@@ -11,6 +11,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.ByteString
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.msgpack.core.MessagePack
@@ -57,6 +58,77 @@ class LanguageClientTest {
     }
 
     @Test
+    fun semanticTokensPreferRangeAndDecodeDocumentRelativePositions() {
+        withSemanticTokenServer(""""range":{},"full":true""") { client, protocol ->
+            assertTrue(client.supportsSemanticTokensRange)
+            assertTrue(client.supportsSemanticTokensFull)
+            val range = LspRange(LspPosition(8, 0), LspPosition(11, 5))
+            val token = client.semanticTokens("/workspace/main.py", range).get(5, TimeUnit.SECONDS).single()
+            assertEquals(LspRange(LspPosition(9, 2), LspPosition(9, 5)), token.range)
+            assertEquals("variable", token.kind)
+            val request = protocol.semanticRequests.remove()
+            val params = request.getAsJsonObject("params")
+            assertEquals("textDocument/semanticTokens/range", request.get("method").asString)
+            assertEquals("file:///workspace/main.py", params.getAsJsonObject("textDocument").get("uri").asString)
+            assertEquals(
+                JsonParser.parseString("""{"start":{"line":8,"character":0},"end":{"line":11,"character":5}}"""),
+                params.get("range"),
+            )
+        }
+    }
+
+    @Test
+    fun semanticTokensRespectRangeOnlyAndFullOnlyServers() {
+        val range = LspRange(LspPosition(8, 0), LspPosition(11, 5))
+        withSemanticTokenServer(""""range":true""") { client, protocol ->
+            assertTrue(client.supportsSemanticTokensRange)
+            assertFalse(client.supportsSemanticTokensFull)
+            assertTrue(client.semanticTokens("/workspace/main.py").get(5, TimeUnit.SECONDS).isEmpty())
+            assertTrue(protocol.semanticRequests.isEmpty())
+            client.semanticTokens("/workspace/main.py", range).get(5, TimeUnit.SECONDS)
+            assertEquals("textDocument/semanticTokens/range", protocol.semanticRequests.remove().get("method").asString)
+        }
+        withSemanticTokenServer(""""range":false,"full":{"delta":true}""") { client, protocol ->
+            assertFalse(client.supportsSemanticTokensRange)
+            assertTrue(client.supportsSemanticTokensFull)
+            client.semanticTokens("/workspace/main.py", range).get(5, TimeUnit.SECONDS)
+            val request = protocol.semanticRequests.remove()
+            assertEquals("textDocument/semanticTokens/full", request.get("method").asString)
+            assertFalse(request.getAsJsonObject("params").has("range"))
+        }
+        withSemanticTokenServer(""""full":false""") { client, protocol ->
+            assertFalse(client.supportsSemanticTokensRange)
+            assertFalse(client.supportsSemanticTokensFull)
+            assertTrue(client.semanticTokens("/workspace/main.py", range).get(5, TimeUnit.SECONDS).isEmpty())
+            assertTrue(protocol.semanticRequests.isEmpty())
+        }
+    }
+
+    private fun withSemanticTokenServer(
+        options: String,
+        test: (LanguageClient, LanguageProtocolListener) -> Unit,
+    ) {
+        val capabilities = ""","semanticTokensProvider":{"legend":{"tokenTypes":["variable"],"tokenModifiers":[]},$options}"""
+        val protocol = LanguageProtocolListener(capabilities)
+        val server = MockWebServer()
+        server.enqueue(MockResponse().withWebSocketUpgrade(protocol))
+        server.start()
+        val transport = GuestVfsClient()
+        val client = LanguageClient(transport)
+        try {
+            transport.connect(server.url("/ws").toString().replaceFirst("http", "ws"), "test-token")
+                .get(5, TimeUnit.SECONDS)
+            client.start("/workspace").get(5, TimeUnit.SECONDS)
+            client.didOpen("/workspace/main.py", "python", 1, "\n".repeat(9) + "  foo\n\nvalue")
+            test(client, protocol)
+        } finally {
+            client.close()
+            transport.close()
+            runCatching { server.shutdown() }
+        }
+    }
+
+    @Test
     fun initializeConfigurationAndDiagnosticsFlowThroughGuestRpcBridge() {
         val server = MockWebServer()
         val protocol = LanguageProtocolListener()
@@ -100,8 +172,9 @@ class LanguageClientTest {
 
 }
 
-private class LanguageProtocolListener : WebSocketListener() {
+private class LanguageProtocolListener(private val additionalCapabilities: String = "") : WebSocketListener() {
     val openedPaths = LinkedBlockingQueue<String>()
+    val semanticRequests = LinkedBlockingQueue<JsonObject>()
     val configurationResponse = java.util.concurrent.CountDownLatch(1)
     val diagnosticsCapability = java.util.concurrent.CountDownLatch(1)
     @Volatile var publishDiagnosticsSupported = false
@@ -159,18 +232,20 @@ private class LanguageProtocolListener : WebSocketListener() {
                 diagnosticsCapability.countDown()
                 val id = message.get("id").asLong
                 webSocket.send(rpcPacket("Message", bridge) {
-                    val response = """{"jsonrpc":"2.0","id":$id,"result":{"capabilities":{"textDocumentSync":1}}}"""
+                    val response = """{"jsonrpc":"2.0","id":$id,"result":{"capabilities":{"textDocumentSync":1$additionalCapabilities}}}"""
                     packMapHeader(2)
                     stringField("bridge_id", bridge)
                     stringField("body", response)
                 })
-                webSocket.send(rpcPacket("Message", bridge) {
-                    val request =
-                        """{"jsonrpc":"2.0","id":99,"method":"workspace/configuration","params":{"items":[{"section":"python.analysis"}]}}"""
-                    packMapHeader(2)
-                    stringField("bridge_id", bridge)
-                    stringField("body", request)
-                })
+                if (additionalCapabilities.isEmpty()) {
+                    webSocket.send(rpcPacket("Message", bridge) {
+                        val request =
+                            """{"jsonrpc":"2.0","id":99,"method":"workspace/configuration","params":{"items":[{"section":"python.analysis"}]}}"""
+                        packMapHeader(2)
+                        stringField("bridge_id", bridge)
+                        stringField("body", request)
+                    })
+                }
             }
             "textDocument/didOpen" -> {
                 val uri = message.getAsJsonObject("params")
@@ -189,6 +264,16 @@ private class LanguageProtocolListener : WebSocketListener() {
                 webSocket.send(rpcPacket("Message", bridge) {
                     val response =
                         """{"jsonrpc":"2.0","id":$id,"result":[{"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}},"newText":"value = missing_name\n"}]}"""
+                    packMapHeader(2)
+                    stringField("bridge_id", bridge)
+                    stringField("body", response)
+                })
+            }
+            "textDocument/semanticTokens/range", "textDocument/semanticTokens/full" -> {
+                semanticRequests.offer(message)
+                val id = message.get("id").asLong
+                webSocket.send(rpcPacket("Message", bridge) {
+                    val response = """{"jsonrpc":"2.0","id":$id,"result":{"data":[9,2,3,0,0]}}"""
                     packMapHeader(2)
                     stringField("bridge_id", bridge)
                     stringField("body", response)
