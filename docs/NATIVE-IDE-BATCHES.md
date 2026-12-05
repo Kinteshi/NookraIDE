@@ -3514,6 +3514,30 @@ Request: "Can you do all of that for me? Find improvement opportunities on the w
 * **Not checked (needs the tablet):** goldens after the Compose 1.13 / Material 3 1.5 move, A19 at runtime, the lane
   itself, the swipe fix (#56) and 0.11's stylus handwriting with the S Pen (A21).
 
+## 91. Stability and performance pass (12-05; done, tablet measurement pending)
+
+A static review of transport, controller callbacks, WebView lifetimes, caches, timers and notebook rendering. Two
+concrete fixes:
+
+* **Guest answers no longer run callers' work on the socket's reader thread.** `GuestVfsClient` completed request
+  futures where OkHttp reads frames, so whatever callers chained ran there: opening a file decoded it and wrote the
+  document cache to disk, and Replace All rewrote files, all while language-server, terminal and Git traffic waited.
+  Answers now complete on one `nookra-vfs-answers` thread (same order as before); the reader only routes frames.
+  Listeners that must see a stream's first events (PTY, RPC) are registered before their request, so the later
+  completion changes nothing for them.
+* **Notebook pictures decode off the main thread, once.** PNG/JPEG outputs were base64- and bitmap-decoded during
+  composition, again each time a plot scrolled back into the lazy list. They now decode on `Dispatchers.Default`
+  into a 16 MB LRU (small, for the memory budget) and show at once when revisited; a first decode holds the PNG's
+  proportions (read from its header) so the list doesn't jump.
+* **Checked and left:** every output WebView is destroyed `onRelease`; Git requests are bounded by the daemon's command
+  timeout and failed on disconnect; the controller's maps are pruned or bounded; terminal find scans at most the
+  10,000-line log on new output; the remote image download has connect and read timeouts. The biggest remaining
+  WebView cost, one per Plotly figure, is batch 92.
+* **Checks:** `GuestVfsClientTest` (answers complete off the reader thread), `RichOutputsTest` (PNG header size); app
+  tests 459 (0 failed, 2 opt-in skipped), `assembleDebug`.
+* **Not checked (needs the tablet):** frame times scrolling a plot-heavy notebook, and opening large files while a
+  terminal streams.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older

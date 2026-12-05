@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -55,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -84,6 +87,7 @@ import io.github.kinteshi.nookraide.notebook.parseDataFrameHtml
 import io.github.kinteshi.nookraide.notebook.sortedBody
 import io.github.kinteshi.nookraide.notebook.tableNumber
 import io.github.kinteshi.nookraide.notebook.toTsv
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 
 /** The cells' gutter width; outputs line up with the source beside it. */
@@ -338,14 +342,7 @@ internal fun CellOutput(
             val views = remember(output) { outputViews(output) }
             val scripted = remember(output, attachedScript) { attachedScript != null || outputHtmlScripted(output) }
             val image = data.get("image/png") ?: data.get("image/jpeg")
-            val bitmap = remember(image) {
-                image?.let {
-                    runCatching {
-                        val bytes = Base64.decode(NotebookDocument.multiline(it), Base64.DEFAULT)
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                    }.getOrNull()
-                }
-            }
+            val bitmap = rememberOutputImage(image)
             fun mime(name: String) = NotebookDocument.multiline(data.get(name))
             val dark = LocalDarkTheme.current
             // "Open plots with a tap": the plot viewer, to zoom, browse, save and share.
@@ -391,12 +388,20 @@ internal fun CellOutput(
                     val page = remember(output, dark) { vegaSpec(data)?.let { (kind, version, spec) -> vegaPage(kind, version, spec, dark) } }
                     if (page != null) ScriptOutput(page, modifier, minHeightDp = 120) else OutputText(mime("text/plain"), colors.onSurface, modifier)
                 }
-                OutputView.Image -> if (bitmap != null) {
+                OutputView.Image -> if (bitmap is OutputImage.Ready) {
                     Image(
-                        bitmap,
+                        bitmap.bitmap,
                         contentDescription = "Cell output image",
                         contentScale = ContentScale.Fit,
                         modifier = modifier.heightIn(max = 520.dp).background(Color.White, RoundedCornerShape(6.dp)).then(openPlot),
+                    )
+                } else if (bitmap is OutputImage.Loading) {
+                    // The PNG's own proportions, so the list doesn't jump when the picture arrives.
+                    val size = remember(image) { image?.let { pngSize(NotebookDocument.multiline(it)) } }
+                    Box(
+                        modifier.heightIn(max = 520.dp)
+                            .then(if (size != null) Modifier.aspectRatio(size.first.toFloat() / size.second) else Modifier.height(160.dp))
+                            .background(colors.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(6.dp)),
                     )
                 } else {
                     OutputText("[image that could not be decoded]", colors.onSurfaceVariant, modifier)
@@ -727,3 +732,55 @@ internal fun attachedScript(outputs: List<JsonObject>, index: Int): String? {
 /** A script-only output that [attachedScript] runs with the HTML output before it. */
 internal fun attachedToPrevious(outputs: List<JsonObject>, index: Int): Boolean =
     index > 0 && attachedScript(outputs, index - 1) != null
+
+internal sealed interface OutputImage {
+    data object Loading : OutputImage
+    data object Failed : OutputImage
+    class Ready(val bitmap: ImageBitmap) : OutputImage
+}
+
+/**
+ * Decoded output pictures, bounded by their bytes: scrolling back to a plot shows it at once rather than decoding it
+ * again. Small, as the app's memory budget is tight.
+ */
+private val outputBitmaps = object : android.util.LruCache<JsonElement, ImageBitmap>(16 * 1024 * 1024) {
+    override fun sizeOf(key: JsonElement, value: ImageBitmap) = value.width * value.height * 4
+}
+
+/** An output's PNG or JPEG, decoded off the main thread (a large plot took a frame or more there). */
+@Composable
+private fun rememberOutputImage(image: JsonElement?): OutputImage {
+    val cached = image?.let(outputBitmaps::get)
+    return androidx.compose.runtime.produceState(
+        initialValue = when {
+            image == null -> OutputImage.Failed
+            cached != null -> OutputImage.Ready(cached)
+            else -> OutputImage.Loading
+        },
+        image,
+    ) {
+        if (image == null || value is OutputImage.Ready) return@produceState
+        value = OutputImage.Loading
+        val decoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            runCatching {
+                val bytes = Base64.decode(NotebookDocument.multiline(image), Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (decoded != null) outputBitmaps.put(image, decoded)
+        value = if (decoded != null) OutputImage.Ready(decoded) else OutputImage.Failed
+    }.value
+}
+
+/** A base64 PNG's pixel size from its header (the first 24 bytes), or null for anything else. */
+internal fun pngSize(base64: String): Pair<Int, Int>? {
+    val head = base64.asSequence().filterNot(Char::isWhitespace).take(32).joinToString("")
+    if (head.length < 32) return null
+    val bytes = runCatching { java.util.Base64.getDecoder().decode(head) }.getOrNull() ?: return null
+    val signature = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte())
+    if (!bytes.copyOfRange(0, 4).contentEquals(signature)) return null
+    fun int(at: Int) = (0 until 4).fold(0) { acc, i -> (acc shl 8) or (bytes[at + i].toInt() and 0xff) }
+    val width = int(16)
+    val height = int(20)
+    return if (width > 0 && height > 0) width to height else null
+}
