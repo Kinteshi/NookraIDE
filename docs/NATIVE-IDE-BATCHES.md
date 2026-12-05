@@ -3565,6 +3565,21 @@ menu offers both ("chart" and "chart in plotly.js"), and Settings has **Plotly r
 * **Not checked (needs the tablet):** gestures inside the notebook's scrolling list, pinch over a chart versus the
   font zoom, S Pen hover, frame times with long lines, and look against plotly.js.
 
+## 93. Recheck Aardink and native Plotly on the reference tablet (A21, A22; 12-05; partial)
+
+Tested Nookra IDE Dev on the Galaxy Tab S11 Ultra against a throwaway workspace served by a host daemon over
+`adb reverse`. Did not open the maintainer's workspace or start, update, or reset the tablet's Linux guest.
+
+* **Compose 1.13 accessibility and goldens:** all five scenarios passed on the batch 92 build. Zero unlabeled
+  clickables; the largest mean channel delta was 0.08 and the largest cell delta was 11.
+* **Aardink:** a fast upward swipe in a 300-line editor fixture left the caret in place and did not raise the keyboard.
+  Staging the changed visible hunk updated the change lane; Show Hover displayed an A19 card from the fixture server.
+* **Chart gestures:** a two-finger pinch changed the chart's axis range without resizing the notebook editor;
+  tapping Reset cleared the zoom.
+* **Responsiveness:** swiped past the first two charts in a 12-chart notebook with 4,000 points in each later chart.
+  A 40,000-line file opened while a terminal command was streaming from the host daemon.
+* **Still open:** physical S Pen handwriting, native versus plotly.js frame times, and concurrent load in the tablet guest.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3657,8 +3672,8 @@ A2, A3, A4, A8, A16, A17 and A19 were done in batches 47–54, and A5's checks i
 | | A18 | – | S to ask, drafted with A15 (61) | Backspace back to a tab stop in leading spaces (VS Code's `useTabStops`); ours does it for hardware keys (batch 53) |
 | **E. After sora is out** | – | – | – | A20 done in batch 59: notebook cells in Aardink (`avf.notebook.cellEditor`, the text field kept as a choice); the hover card and find's matches in them in batch 60 |
 | **D. Each release** | A12 | habit | S per release | Review each Aardink release against the plan and these lists, bump the pin, recheck (plan, "Release reviews"); with A19, check its reflection still works. Last: 0.12.1 in batch 90 |
-| | A21 | – | S, the tablet | After 0.12.1 (batch 90): goldens (Compose 1.13), A19 at runtime, the Git change lane, the fast-swipe fix (#56) and S Pen handwriting (0.11) |
-| | A22 | – | S, the tablet | Batches 91–92: native Plotly gestures in the notebook list, pinch versus font zoom, plot-heavy scrolling, large files while a terminal streams |
+| | A21 | Partial (93) | S, the tablet | Goldens, Git change lane, fast swipe (#56) and the A19 hover card passed. Remaining: physical S Pen handwriting |
+| | A22 | Partial (93) | S, the tablet | Chart pinch/reset, plot-heavy scrolling and a large file during host terminal streaming passed. Remaining: native versus plotly.js frame times and concurrent load in the tablet guest |
 
 Why these groups:
 * A: A7 is the first day of A5's daily use, and A6 follows the period the user picks. The general backlog's group 1 starts
