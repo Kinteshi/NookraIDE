@@ -3497,6 +3497,23 @@ Request: "Can you do all of that for me? Find improvement opportunities on the w
   daemons, installer and checksums. The maintainer confirmed trademark clearance; `main` is protected with required
   pull requests, CI checks and conversation resolution, and force-push/deletion prevention.
 
+## 90. Aardink 0.12.1 release review and the Git change lane (12-05; done, tablet checks pending)
+
+* **Release review (A12):** read 0.11.0, 0.12.0 and 0.12.1 (changelogs, `MIGRATION_0.12.md`, roadmap) against the plan;
+  the row is in [AARDINK-SWITCH-PLAN.md](AARDINK-SWITCH-PLAN.md#release-reviews). Pinned `0.12.1`. It moves to Compose
+  1.13 and must compile against API 37.1: `compileSdk` is now `release(37) { minorApiLevel = 1 }` and CI/release install
+  `platforms;android-37.1`. The app now resolves Compose UI 1.13.0 and Material 3 1.5.0. No source change was needed.
+  `AardinkGeometry`'s reflection targets (A19) still exist in the AAR (`javap`).
+* **Git change lane (`scm.diffDecorations`, on; Settings → Source control, "Changes in the gutter"):** Aardink's diff
+  lane (a real diff since 0.12, with deleted-line marks) now shows lines added, changed or deleted against the Git
+  index, as VS Code's quick diff does. The base is rebuilt without a new daemon request: `reversePatch` applies the
+  file's unstaged `git diff` in reverse to the saved text. It follows every new Git status (after saves and Git
+  operations) and tab switches. Untracked files, notebooks, device folders and a diff that no longer fits get no lane.
+* **Checks:** `DiffModelsGitTest` adds a fixed case and 60 random edits round-tripped through real
+  `git diff --no-index`; app tests 457 (0 failed, 2 opt-in skipped), `assembleDebug`.
+* **Not checked (needs the tablet):** goldens after the Compose 1.13 / Material 3 1.5 move, A19 at runtime, the lane
+  itself, the swipe fix (#56) and 0.11's stylus handwriting with the S Pen (A21).
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3524,6 +3541,10 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | **On its own** | G12 | 64 | Done in 85 | Replaced Gemini CLI (`@google/gemini-cli` on Node.js) with Google Antigravity CLI v1.5.12 standalone binary (`antigravity acp --stdio`), pinned SHA-256 for `aarch64`/`x86_64`, `antigravity acp --login && exit`, legacy `"gemini"` setting migration |
 | | G19 | – | Done in 81 | Debugger hover values while paused (`evaluate(context="hover")`) + Copilot partial accept word-by-word (`Ctrl+Right`) |
 | | G11 | – | ? | Copilot exits after a daemon restart (watching) |
+| **12. From the Aardink 0.12 review** (12-05) | G42 | – | M | The Git diff dialog on Aardink's `CodeDiffEditorLayout`: coloured side by side (inline when narrow), F7 between changes; our hunk stage/discard actions kept |
+| | G43 | – | M | Semantic colours for the visible lines first, through `LanguageService.semanticTokens(range)` (`textDocument/semanticTokens/range`) |
+| **13. Fewer WebViews** (user, 12-05) | G44 | – | L | Plotly figures drawn natively (batch 92 starts it); plotly.js stays for what isn't drawn natively |
+| | G45 | – | S–M | Markdown file preview without a WebView when it has no math or raw HTML (the cells' native renderer) |
 | | G41 | Done in 76 | S | **Zero-download syntax highlighting via `com.aardarch:aardink-languages:0.10.0`** (user, 11-17). Done in batch 76 (with stability pass): wired `BuiltInLanguages` (20 languages, `PlainText` excluded) ahead of `tm4e` + Open VSX Grammar Packs (with `languagePackOffer` quiet for built-in files and `(built in)` noted in the pack picker), added `BuiltInSemanticTokenizer` (`lastRawResult` `ScanCache` preservation) while keeping `LanguageConfiguration` (`A14`) disabled, keyed Markdown side-preview editors by path, and mapped `SyntaxPalette` (`classic` / `materialYou`), `HighContrast` font styles, and `EditorThemeParser.fromJson` (imported JSON themes) onto Aardink `TokenType` entries |
 | **8. First run and connections** | – | – | – | Done in batch 61 (G22): the status in the chip, a calm banner, the Connections dialog. The request was: Rework the first run, setup, connection management and the offline experience (user, 11-09). The red banner when the guest is away is alarming while the app is still usable offline: say it calmly. The connection chip shows the whole status; a tap opens one dialog to choose a connection, create new ones (tablet guest, computer), and troubleshoot (port forwarding, guest stopped, pairing again). Builds on R7's Get started card and Connect-leads-to-setup |
 | **9. Files in and out of the app** (user, 11-09) | G24 | – | Done in 62 | **Explorer's selection, with an action bar below.** The multi-selection exists (Ctrl+tap, Shift+tap, Select in a row's menu) but only drag and drop uses it: while something is selected, a bar under Explorer with what applies to all of it (share, download, copy path, move, delete, clear the selection), and an easy way in by touch (long press). The other items' actions go there |
@@ -3568,7 +3589,7 @@ Why these groups:
 #### Aardink switch backlog
 
 Until Aardink replaces sora: the remaining phases of the [plan](AARDINK-SWITCH-PLAN.md), which has the details, and
-what the switch is waiting on. Phases 0–7 are done (batches 42–57: sora was removed in 57), on Aardink 0.10.0 (pin bumped in 72, native `0.10.0` features adopted in 73; switched on 0.9.0 in batches 45–57); A1 was phase 3, A7 concluded 11-17, and
+what the switch is waiting on. Phases 0–7 are done (batches 42–57: sora was removed in 57), on Aardink 0.12.1 (bumped in 90; 0.10.0 in 72, native `0.10.0` features adopted in 73; switched on 0.9.0 in batches 45–57); A1 was phase 3, A7 concluded 11-17, and
 A2, A3, A4, A8, A16, A17 and A19 were done in batches 47–54, and A5's checks in 55.
 
 | Group | # | Item | Size | Description |
@@ -3583,7 +3604,8 @@ A2, A3, A4, A8, A16, A17 and A19 were done in batches 47–54, and A5's checks i
 | | A15 | 76 | S to ask, drafted with A18 (61) | Typing over auto-inserted closers; ours does it for hardware keys |
 | | A18 | – | S to ask, drafted with A15 (61) | Backspace back to a tab stop in leading spaces (VS Code's `useTabStops`); ours does it for hardware keys (batch 53) |
 | **E. After sora is out** | – | – | – | A20 done in batch 59: notebook cells in Aardink (`avf.notebook.cellEditor`, the text field kept as a choice); the hover card and find's matches in them in batch 60 |
-| **D. Each release** | A12 | habit | S per release | Review each Aardink release against the plan and these lists, bump the pin, recheck (plan, "Release reviews"); with A19, check its reflection still works |
+| **D. Each release** | A12 | habit | S per release | Review each Aardink release against the plan and these lists, bump the pin, recheck (plan, "Release reviews"); with A19, check its reflection still works. Last: 0.12.1 in batch 90 |
+| | A21 | – | S, the tablet | After 0.12.1 (batch 90): goldens (Compose 1.13), A19 at runtime, the Git change lane, the fast-swipe fix (#56) and S Pen handwriting (0.11) |
 
 Why these groups:
 * A: A7 is the first day of A5's daily use, and A6 follows the period the user picks. The general backlog's group 1 starts

@@ -193,6 +193,8 @@ data class WorkbenchSettings(
     val languageDownloads: LanguageDownloads = LanguageDownloads.Ask,
     /** Explorer colours and letters for changed files (`git.decorations.enabled`). */
     val gitDecorations: Boolean = true,
+    /** The editor's change lane against the Git index (`scm.diffDecorations`; "none" turns it off). */
+    val diffDecorations: Boolean = true,
     /** Explorer colours and counts for files with problems (`problems.decorations.enabled`). */
     val problemDecorations: Boolean = true,
     /** The launcher's long-press menu lists the recent folders. */
@@ -324,6 +326,7 @@ data class WorkbenchSettings(
         const val PORT_NOTIFICATIONS = "remote.autoForwardPortsNotify"
         const val LANGUAGE_DOWNLOADS = "avf.languages.download"
         const val GIT_DECORATIONS = "git.decorations.enabled"
+        const val DIFF_DECORATIONS = "scm.diffDecorations"
         const val PROBLEM_DECORATIONS = "problems.decorations.enabled"
         const val LAUNCHER_SHORTCUTS = "avf.launcher.recentFolders"
         const val DETECT_INDENTATION = "editor.detectIndentation"
@@ -475,6 +478,7 @@ data class WorkbenchSettings(
                 portNotifications = bool(PORT_NOTIFICATIONS, defaults.portNotifications),
                 languageDownloads = LanguageDownloads.entries.firstOrNull { it.key == string(LANGUAGE_DOWNLOADS) } ?: defaults.languageDownloads,
                 gitDecorations = bool(GIT_DECORATIONS, defaults.gitDecorations),
+                diffDecorations = string(DIFF_DECORATIONS)?.let { it != "none" } ?: defaults.diffDecorations,
                 problemDecorations = bool(PROBLEM_DECORATIONS, defaults.problemDecorations),
                 launcherShortcuts = bool(LAUNCHER_SHORTCUTS, defaults.launcherShortcuts),
                 detectIndentation = bool(DETECT_INDENTATION, defaults.detectIndentation),

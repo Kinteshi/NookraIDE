@@ -3008,6 +3008,37 @@ class WorkbenchController(private val context: Context) {
         if (!settings.gitBlame) blameLines = emptyMap()
     }
 
+    /** A file's text as the Git index has it: the base of the editor's change lane (`scm.diffDecorations`). */
+    data class GitBaseline(val path: String, val text: String)
+
+    var gitBaseline by mutableStateOf<GitBaseline?>(null)
+        private set
+    private var gitBaselinePath: String? = null
+
+    /**
+     * Rebuilds the change lane's base for [path] from the saved text and its unstaged `git diff`, so no new daemon
+     * request is needed. Untracked files get none, as in VS Code; so does a file the diff no longer fits.
+     */
+    fun loadGitBaseline(path: String) {
+        val root = guestWorkspace?.trimEnd('/')?.plus("/")
+        val document = documents.firstOrNull { it.path == path }
+        val saved = document?.savedText
+        val repo = gitStatus
+        val relative = root?.let { path.removePrefix(it) }
+        if (!settings.diffDecorations || root == null || !path.startsWith(root) || path in notebooks || document?.binary != false ||
+            saved == null || repo == null || repo.entries.any { it.path == relative && it.status == GitFileStatus.Untracked }
+        ) {
+            gitBaselinePath = null
+            gitBaseline = null
+            return
+        }
+        gitBaselinePath = path
+        runGit(null, GitOperation.DiffFile(relative!!, false)) { result ->
+            if (gitBaselinePath != path) return@runGit
+            gitBaseline = (result as? GitResult.Diff)?.let { reversePatch(saved, it.patch) }?.let { GitBaseline(path, it) }
+        }
+    }
+
     fun answerGitPrompt(prompt: GitEvent.Prompt, answer: String?) {
         dialog = null
         // An empty answer makes Git fail the credential request instead of hanging.

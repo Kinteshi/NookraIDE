@@ -1,6 +1,6 @@
 # Plan: switching from sora-editor to Aardink
 
-Status: **done** (2026-11-08, batch 57; updated to Aardink 0.10.0 in batch 72 and adopted native 0.10.0 features in batch 73): **Aardink is the editor**; sora-editor and its setting were removed
+Status: **done** (2026-11-08, batch 57; updated to Aardink 0.10.0 in batch 72, adopted native 0.10.0 features in batch 73, and moved to 0.12.1 with the Git change lane in batch 90): **Aardink is the editor**; sora-editor and its setting were removed
 in phase 7. tm4e, which colours code, is carried in the app's `tm4e` module. A7 (Book Cover / on-screen keyboard trial) was concluded on 11-17; left:
 the asks to Aardink, and a review of each release.
 
@@ -26,21 +26,21 @@ Build Aardink beside sora and flip when it reaches parity, so the app stays usab
 
 ## Requests to Aardink
 
-Reviewed against each release (see [Release reviews](#release-reviews)); last against 0.10.0 on 11-17 (batch 72).
+Reviewed against each release (see [Release reviews](#release-reviews)); last against 0.12.1 on 12-05 (batch 90).
 Filing them is the user's decision.
 
-| # | Request | Where it stands (0.10.0) | Unblocks |
+| # | Request | Where it stands (0.12.1) | Unblocks |
 |---|---|---|---|
-| 1 | Public text positions: pixel rect for an offset or line | Not on the roadmap. **Needed far less since 0.9:** inline text, inlay hints, code lens, ghost text, Markdown hover and signature help are built in | Our reflection into Aardink's internals (batch 54, A19), which puts the workbench's cards at their text; with it, that goes |
+| 1 | Public text positions: pixel rect for an offset or line | Not on the roadmap (0.13 brings view state and cross-file navigation hooks, not positions). **Needed far less since 0.9:** inline text, inlay hints, code lens, ghost text, Markdown hover and signature help are built in | Our reflection into Aardink's internals (batch 54, A19), which puts the workbench's cards at their text; with it, that goes |
 | 2 | Gutter icon in a decoration, and a host callback for gutter taps | Not on the roadmap | Breakpoint icons and taps in the gutter; bars by kind, F9 and the menu meanwhile (batch 47) |
 | 3 | Ghost text, inlay hints, code lens | **Delivered in 0.9; widened in 0.10** (`InlineCompletion.isSnippet`, `InlayHint.tooltip`, `onOpenLink` on hover/signature popups, `CodeEditorState.refreshLanguageFeatures()`) | Copilot snippets as ghost text, inlay tooltips, interactive popup links, manual/server refresh |
 | 4 | Semantic token layer | **Delivered in 0.9; refined in 0.10** (`LspClient` single-pass parsing + `semanticTokens/full/delta`, 3-pass slow-highlight threshold). Ours works already (batch 44) | Replacing custom semantic spans if completion moves fully onto `LanguageService` |
-| 5 | Saved view state (scroll, folds) | 1.0 | Optional: we can keep it per tab |
-| 6 | The slow frames as a gesture starts | 0.10 added JVM (`:editor:jvmPerfTest`), Android CI (`android-perf`) and `:sample` baseline-profile gates plus partial-highlighting fixes (partial highlight no longer re-scans whole document line starts); needs tablet gesture recheck | Better scrolling |
-| 8 | **Completion list at the caret on Android with a hardware keyboard** (backlog 77): `PlatformInfo.hasSoftKeyboard` is fixed at true in 0.10.0, so suggestions are a touch strip only | Not on the roadmap | Choosing suggestions from the Book Cover. Drafted. Our own list stands in since batch 51 (backlog 78, a setting), so it no longer blocks phase 6; removed when it ships |
-| 9 | `LanguageConfiguration` loads on Android (backlog 75): the unescaped brace regex (`\{\d+(,\d*)?}`) in `Quantifier` is still present in 0.10.0 | Bug in 0.9.0 and 0.10.0 | Dropping our own reader |
+| 5 | Saved view state (scroll, folds) | **0.13** on the roadmap (`saveViewState` / `restoreViewState`) | Optional: we can keep it per tab |
+| 6 | The slow frames as a gesture starts | 0.10 added JVM (`:editor:jvmPerfTest`), Android CI (`android-perf`) and `:sample` baseline-profile gates plus partial-highlighting fixes (partial highlight no longer re-scans whole document line starts); 0.12.1 fixed a fast finger swipe moving the caret and raising the keyboard (#56); needs tablet gesture recheck | Better scrolling |
+| 8 | **Completion list at the caret on Android with a hardware keyboard** (backlog 77): `PlatformInfo.hasSoftKeyboard` is still fixed at true on Android in 0.12.1, so suggestions are a touch strip only | Not on the roadmap | Choosing suggestions from the Book Cover. Drafted. Our own list stands in since batch 51 (backlog 78, a setting), so it no longer blocks phase 6; removed when it ships |
+| 9 | `LanguageConfiguration` loads on Android (backlog 75): the unescaped brace regex (`\{\d+(,\d*)?}`) in `Quantifier` is still present in 0.12.1 | Bug in 0.9.0 through 0.12.1 | Dropping our own reader |
 | 10 | Type over auto-inserted closers (backlog 76) | Not on the roadmap | Dropping our key-level type-over, and the on-screen keyboard's doubled closers |
-| 7 | Samsung's keyboard: Enter and Shift+arrows (backlog 73) | 1.0 plans device validation with Samsung's keyboard. Unchanged in 0.10.0 release notes | Removing our workaround |
+| 7 | Samsung's keyboard: Enter and Shift+arrows (backlog 73) | 1.0 plans device validation with Samsung's keyboard. Unchanged through 0.12.1. 0.11.0's stylus handwriting is new input to recheck on the S Pen | Removing our workaround |
 
 If 1 or 2 are declined, a fork is allowed by the licence but is a real maintenance cost; ask the user before going there.
 
@@ -156,6 +156,7 @@ the user the full backlog and what changed in coverage.
 
 | Release | Reviewed | What changed for us |
 | --- | --- | --- |
+| 0.12.1 (with 0.11.0 and 0.12.0) | 12-05, batch 90 | 0.12.1 moves to Compose 1.13 / Material 3 1.13 and needs API 37.1 to compile (`compileSdk` 37.1; CI installs `platforms;android-37.1`); the app now resolves Compose UI 1.13.0 and Material 3 1.5.0, so the tablet goldens need a recheck. Recompiled with no source change; `AardinkGeometry` reflection (A19) verified with `javap` (runtime still to check on the tablet). Adopted the diff lane (now a real diff, `LineDiffKind.Deleted`) as the Git change lane, `scm.diffDecorations`. Candidates: `CodeDiffEditorLayout` for the diff dialog (G candidate), `LanguageService.semanticTokens(range)`, stylus handwriting (0.11) and the swipe fix (#56) on the tablet. Not useful to us: `EditorOptions.hoverDelayMs` (our hover card is the workbench's). Requests 1, 2, 7, 8, 9 and 10 unchanged; 5 is on the 0.13 roadmap. |
 | 0.10.0 | 11-17, batch 72–73 | Batch 72 recompiled cleanly (`EditorCommand.SearchWorkspace` and defaulted parameters on `EditorOptions`, `EditorTheme`, `InlayHint`, `InlineCompletion`, `CodeEditorLayout`), with `AardinkGeometry` reflection (`A19`) verified. Batch 73 adopted `CodeEditorState.refreshLanguageFeatures()`, `LanguageService.formatOnType` / `formatOnTypeCharacters` (`editor.formatOnType`), `workspace/codeLens/refresh` and `workspace/semanticTokens/refresh` client triggers, `InlayHint.tooltip`, `InlineCompletion.isSnippet`, `CodeEditorLayout(onSearchWorkspace)`, `HighContrastDark` / `HighContrastLight` + `ChromeColors` (`SyntaxColors.HighContrast` and imported VS Code workbench colors), and `EditorOptions` (`lineNumbers` styles, `cursorStyle`, `cursorBlinking`, `smoothScrolling`, `indentGuides`, `bracketPairGuides`, `wrappingIndent`, `scrollBeyondLastLine`). Requests 1, 2, 7, 8, 9 (`LanguageConfiguration` regex still unescaped on Android) and 10 are unchanged. |
 | 0.8.0 | 11-04 | Decorations, change events, commands, keybindings, Material 3 themes (batch 41 revisit). |
 | 0.9.0 (phase 3 on it) | 11-08, batch 46 | Found requests 8 to 10 (completion list with a hardware keyboard, `LanguageConfiguration` on Android, type-over). |

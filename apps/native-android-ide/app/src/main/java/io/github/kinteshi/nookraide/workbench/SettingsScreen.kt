@@ -499,6 +499,7 @@ private fun LazyListScope.files(controller: WorkbenchController, settings: Workb
         }
     }
     item { SwitchRow(Icons.Outlined.Rule, "Git marks", "Changed files in colour with their letter (M, U, A, D, ! for a conflict); their folders in colour", settings.gitDecorations) { set(WorkbenchSettings.GIT_DECORATIONS, it) } }
+    item { SwitchRow(Icons.Outlined.Rule, "Changes in the gutter", "Bars beside the line numbers for lines added, changed or deleted since the last stage or commit", settings.diffDecorations) { set(WorkbenchSettings.DIFF_DECORATIONS, if (it) "all" else "none") } }
     item { SwitchRow(Icons.Outlined.History, "Git blame on the cursor's line", "Who last changed the line and when, faintly at its end (saved files; Git: Toggle Blame Editor Decoration)", settings.gitBlame) { set(WorkbenchSettings.GIT_BLAME, it) } }
     item { SwitchRow(Icons.Outlined.ErrorOutline, "Problem marks", "Files with errors or warnings in red or yellow with their count", settings.problemDecorations) { set(WorkbenchSettings.PROBLEM_DECORATIONS, it) } }
     item { Section("Tabs and files") }

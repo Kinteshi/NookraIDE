@@ -7,11 +7,14 @@ plugins {
 }
 
 /** The editor engine; also in BuildConfig, for Copy Diagnostics. */
-val aardinkVersion = "0.10.0"
+val aardinkVersion = "0.12.1"
 
 android {
     namespace = "io.github.kinteshi.nookraide"
-    compileSdk = 37
+    // Aardink 0.12.1 (Compose 1.13) needs API 37.1.
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "io.github.kinteshi.nookraide"
