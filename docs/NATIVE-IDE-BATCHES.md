@@ -3645,6 +3645,108 @@ The user asked for a tablet-ready sample and said, “Please do A22.”
   `assembleDebug` succeeded; daemon/protocol tests 156 passed; Clippy completed with four pre-existing warnings.
   Temporary screenshots and the UI dump were removed.
 
+## 98. Native Plotly interaction and compatibility research (12-05; done, no app change)
+
+The maintainer asked to research relevant Plotly features beyond `text_auto` and hover mode, and to put later work
+in the backlog. Controls should not all stay visible: keep the main actions inline, with more controls available
+on demand in the expanded view. This is research and scope registration, not approval to implement the candidates.
+
+### Evidence and current gaps
+
+Compared the official Plotly configuration, hover, text, axes, update-state and event documentation with
+`PlotlyFigure.kt`, `NativePlotlyOutput.kt`, `PlotlyOutput.kt`, `PlotViewer.kt` and `PlotlyFigureTest.kt`.
+Priorities below are engineering recommendations based on correctness, the maintainer's feedback and the existing
+2D renderer; they are not measured feature-use frequencies.
+
+* **Interaction (G47):** native already pinches, Ctrl-wheel zooms, pans after zooming, resets, and toggles legend entries.
+  It has no rectangle zoom or interaction-mode controls. Plotly's modebar is normally hover-revealed, not permanently
+  visible. Proposed inline UI: expand/actions and contextual reset only; the expanded viewer exposes an on-demand,
+  keyboard-accessible toolbar with zoom in/out, pan, rectangle zoom, autoscale and reset. Do not hide it while it has
+  keyboard focus or an active operation. Keep ordinary notebook dragging as scrolling until a chart mode is explicitly
+  selected. Respect axis `fixedrange`, `dragmode` and static configuration when present; distinguish restoring the
+  figure's initial range from autoscaling current data. Keep controls outside the exported chart layer.
+* **Hover (G48):** native selects one point with a line-specific heuristic; it does not read `hovermode`, `hoverinfo`,
+  `hovertemplate` or `customdata`. Plotly Express generates hover templates even for ordinary figures, so this is not
+  merely an advanced feature. Implement closest/x/y/unified/off, trace inclusion rules and common generated templates
+  (`x`, `y`, `z`, label/value/percent, text, `customdata[n]`, `<extra>` and numeric/date formatting).
+  Use a bounded, non-executable formatter shared with labels and ticks. Unsupported template syntax must have an
+  explicit fallback rather than showing different information silently. Add touch inspection and evaluate S Pen
+  hover separately from the existing mouse-only hover branch. Shared-x hover must show one entry per participating
+  trace, not an interpolated or decimated substitute for source values.
+* **Text (G49):** `text_auto`, `hover_data`, `hover_name` and `labels` are Python authoring conveniences; implement their
+  generated figure attributes rather than inventing Android parameters with those names. Nonempty `texttemplate`
+  currently falls back; visible bar/scatter text and heatmap text are also rejected. Cover bar/heatmap values first,
+  then scatter and pie labels: `text`, `texttemplate`, `textposition`, `textinfo`, formatting and fit behavior.
+  Respect explicit placement and `uniformtext` hide/show policy, and keep contrast readable in the native theme.
+  Bound layout work and do not compose a UI element for every dense point.
+* **Honest support and state (G50):** the current support gate rejects selected features, not all unknown attributes.
+  `config` is passed to plotly.js but not read by native. Native keeps local zoom/hidden state unconditionally while
+  composed; this is not Plotly's `uirevision` reset policy, and the expanded viewer keys on the figure object.
+  Classify supported semantics, deliberate native styling and unsupported behavior; surface fallback reasons and
+  keep the manual plotly.js choice. Resolve relevant template defaults as well as explicit attributes.
+  Preserve/reset state by output identity, trace identity and revision, including inline/expanded transitions.
+  Do not blindly reject every unknown key: ordinary Plotly Express templates would otherwise eliminate native use.
+* **Scientific meaning (G52):** current axes support types/ranges/categories, but not custom tick formats/values,
+  prefixes/suffixes, `fixedrange` or `scaleanchor`; marker symbols/opacity are not modeled, and size arrays/error bars
+  are rejected. Heatmap colour limits have partial support, not full shared colour-axis semantics. Prioritize units,
+  explicit ticks, equal-aspect heatmaps, shared colour bounds, marker sizes/symbols/opacity and error bars over decorative
+  styling. Do not let a stretched image, altered colour normalization or missing uncertainty silently change meaning.
+* **Selection (G51):** box/lasso needs source trace/point identities, selected/unselected styling and clear/add/remove
+  behavior. Hit testing currently returns tooltip text rather than point identifiers; histograms aggregate samples and
+  pies merge labels. Selection must refer to original points (or explicitly mapped aggregates), never decimated pixels
+  or filtered trace positions. Begin with scatter/markers; only offer modes supported by that trace type.
+* **Events versus widgets (G55):** a native click/selection/range-change callback API is useful, but a saved MIME figure
+  has no Python callback connection. Plotly `FigureWidget` uses the Jupyter widget path (currently anywidget), distinct
+  from this MIME renderer. Keep local selection useful without a kernel; defer native widget comm integration and
+  linked-chart Python callbacks to their own design. Do not execute embedded JavaScript in the native adapter.
+* **Broader plots and a library (G53, G54):** facets/subplots, additional axes, annotations/reference lines and range
+  selectors are valuable but substantially widen geometry and interaction scope. Subplots/annotations already fall
+  back; ignored range controls should be covered by G50's support policy until separate scoped work is selected.
+  3D, maps and arbitrary animation/shape editing are not initial native goals.
+  Extract a library only after interactions, state and support reporting settle: chart model/rendering/state/event
+  APIs separate from a Plotly JSON adapter and Nookra's notebooks, guest connections and export/storage actions.
+
+### Recommended order and verification gates
+
+1. **G50 + G47 (M + M):** truthful compatibility/state handling and compact expanded-view interaction controls.
+   Validate exact ranges for rectangle zoom, fixed axes, initial reset versus autoscale, notebook scroll arbitration,
+   keyboard/touch operation, toolbar visibility and PNG export without controls.
+2. **G48 + G49 (L + L):** shared formatting plus hover and labels. Compare fixtures generated by Plotly Express
+   and graph objects, covering hidden traces, nulls, custom data, dates, percentages and unsupported expressions.
+3. **G52 then G51 (L each):** scientific fidelity and local selection. Verify equal-aspect geometry, displayed units
+   and colour bounds; selection payloads must retain original point indices after hiding/reordering/decimation.
+4. **G53/G55/G54:** select specific broader plots or widget needs before building them; library feasibility follows
+   the stable interaction/event API, rather than forcing extraction now.
+
+The existing 12,000-point saved notebook is a useful regression workload, not a complete compatibility suite.
+Reuse the existing tablet budgets (250 MB PSS and 16 ms p95 key-to-frame) for their defined workloads; separately
+record chart-specific frame/interaction latency and memory under identical conditions. Batch 97's plot-heavy debug
+PSS (290,015 KB native) does not demonstrate that the general memory budget is met. Establish chart acceptance
+thresholds explicitly before implementation rather than reusing a key-to-frame metric as a chart benchmark.
+
+### Sources (read 12-05)
+
+* [Configuration and modebar](https://plotly.com/python/configuration-options/): reveal behavior, static charts, zoom
+  configuration and export controls.
+* [Hover text and formatting](https://plotly.com/python/hover-text-and-formatting/): shared/unified hover, Express
+  generated templates, custom data and formatting.
+* [Text and annotations](https://plotly.com/python/text-and-annotations/) and
+  [heatmap labels/aspect](https://plotly.com/python/heatmaps/): trace text versus annotations, `uniformtext` and `text_auto`.
+* [Axes](https://plotly.com/python/axes/), [axis reference](https://plotly.com/python/reference/layout/xaxis/) and
+  [layout reference](https://plotly.com/python/reference/layout/):
+  axis semantics, click/selection modes and revision controls.
+* [Interaction persistence](https://plotly.com/javascript/uirevision/) and
+  [event payloads](https://plotly.com/javascript/plotlyjs-events/): reset semantics, source point indices and aggregate bins.
+* [FigureWidget](https://plotly.com/python/figurewidget/): the widget path is distinct from static MIME figures.
+
+**Found on review:** compatibility claims must separate implemented rendering from ignored interaction settings.
+Official live docs can describe features newer than the fallback's pinned plotly.js 4.1.1; validate the intended
+version when generating fixtures, and do not promise complete current-Plotly parity.
+**Checks:** second-pass source/document review and `git diff --check`. No app code changed, no packages installed,
+and no tablet interaction in this research batch. Rechecked the required app tests/debug assemble (up-to-date;
+existing report: 477 tests, 475 passed, 2 skipped), 156 Rust tests and Clippy (four existing warnings). Latest successful
+listed CI is on `958917b`; later local batches have no matching CI run. G47-G55 are registered, not implemented.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3677,6 +3779,15 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | **13. Fewer WebViews** (user, 12-05) | G44 | done (92) | L | Plotly figures drawn natively; plotly.js stays for what isn't drawn natively. Tablet check completed in batch 97 (A22) |
 | | G46 | Done in 94 | S–M | Native Plotly charts open full screen in the plot viewer and export as PNG |
 | | G45 | Done in 94 | S–M | Plain Markdown file preview uses the cells' native renderer; HTML fallback remains |
+| **14. Native Plotly follow-ups** (research, 98) | G50 | – | M | **First:** honest capability/fallback reporting, relevant config/template defaults, identity/revision-based interaction state across updates and expanded view; prerequisite for promising parity |
+| | G47 | – | M | **First, with G50:** minimal inline controls; on-demand expanded toolbar for zoom/pan/rectangle zoom, autoscale and reset, fixed axes, scroll arbitration, accessible controls excluded from PNG export |
+| | G48 | – | L | **Next:** closest/x/y/unified/off hover; Express templates/customdata, common numeric/date formatting and touch/pen inspection; shared formatter with G49 |
+| | G49 | – | L | **Next:** native bar/heatmap labels, then scatter/pie text; generated `text_auto` attributes, placement, contrast and fit policy; depends on formatter from G48 |
+| | G52 | – | L | **Next:** scientific fidelity: tick units/values, aspect/axis constraints and shared colour limits, marker size/symbol/opacity and error bars; use G50's support policy |
+| | G51 | – | L | Box/lasso/click selection for supported traces, original point IDs and selected styling; depends on G47 modes and G50 identity/state; local use needs no kernel |
+| | G53 | – | L+ | Later, select scope: facets/subplots/additional axes, annotations/reference lines and range selectors; retain WebView until supported |
+| | G55 | – | L+ | Later: native FigureWidget comm/events and Python linked-chart callbacks; depends on G51 event identities, separate from saved MIME figures |
+| | G54 | – | M to assess; L to extract | Later: standalone Compose chart library with separate Plotly adapter; after G47-G52 state/interaction/event contracts stabilize |
 | | G41 | Done in 76 | S | **Zero-download syntax highlighting via `com.aardarch:aardink-languages:0.10.0`** (user, 11-17). Done in batch 76 (with stability pass): wired `BuiltInLanguages` (20 languages, `PlainText` excluded) ahead of `tm4e` + Open VSX Grammar Packs (with `languagePackOffer` quiet for built-in files and `(built in)` noted in the pack picker), added `BuiltInSemanticTokenizer` (`lastRawResult` `ScanCache` preservation) while keeping `LanguageConfiguration` (`A14`) disabled, keyed Markdown side-preview editors by path, and mapped `SyntaxPalette` (`classic` / `materialYou`), `HighContrast` font styles, and `EditorThemeParser.fromJson` (imported JSON themes) onto Aardink `TokenType` entries |
 | **8. First run and connections** | – | – | – | Done in batch 61 (G22): the status in the chip, a calm banner, the Connections dialog. The request was: Rework the first run, setup, connection management and the offline experience (user, 11-09). The red banner when the guest is away is alarming while the app is still usable offline: say it calmly. The connection chip shows the whole status; a tap opens one dialog to choose a connection, create new ones (tablet guest, computer), and troubleshoot (port forwarding, guest stopped, pairing again). Builds on R7's Get started card and Connect-leads-to-setup |
 | **9. Files in and out of the app** (user, 11-09) | G24 | – | Done in 62 | **Explorer's selection, with an action bar below.** The multi-selection exists (Ctrl+tap, Shift+tap, Select in a row's menu) but only drag and drop uses it: while something is selected, a bar under Explorer with what applies to all of it (share, download, copy path, move, delete, clear the selection), and an easy way in by touch (long press). The other items' actions go there |

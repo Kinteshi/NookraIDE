@@ -19,7 +19,10 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   and A19 hover checks using a disposable host daemon. **Batch 97** added a saved-output Plotly sample and completed
   A22's paired renderer comparison under one verified guest load: p95 was 12 ms native and 13 ms plotly.js, while
   PSS was 290,015 KB and 314,733 KB respectively. This short single-device run is indicative, not a general
-  performance claim.
+  performance claim. **Batch 98** researched native Plotly follow-ups and registered G47-G55, without app changes.
+  Recommended first: G50's honest capability/revision handling with G47's minimal inline controls and on-demand
+  expanded toolbar; hover/labels and scientific fidelity follow. Selection, native widget callbacks and eventual
+  library extraction are distinct scopes. The maintainer has not selected an implementation batch.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was
