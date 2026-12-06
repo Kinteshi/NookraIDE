@@ -394,10 +394,10 @@ internal fun PlotlyChart(
                     },
             ) {
                 if (pie != null) {
-                    drawPie(pie, hidden, geometry, measurer, style)
+                    drawPie(pie, hidden, geometry, measurer, style, figure.textPolicy, colors.onSurface)
                 } else {
                     val shown = view ?: PlotView(auto.first, auto.second)
-                    drawCartesian(figure, hidden, shown, geometry, measurer, style, colors.outlineVariant, colors.onSurfaceVariant, heatBitmaps)
+                    drawCartesian(figure, hidden, shown, geometry, measurer, style, colors.outlineVariant, colors.onSurfaceVariant, colors.onSurface, heatBitmaps)
                 }
                 hover?.let { drawTooltip(it, measurer, tooltipStyle, colors.surfaceContainerHigh, colors.outline) }
             }
@@ -488,6 +488,7 @@ private fun DrawScope.drawCartesian(
     style: TextStyle,
     grid: Color,
     axisText: Color,
+    labelText: Color,
     heatBitmaps: HashMap<Pair<Boolean, Boolean>, ImageBitmap>,
 ) {
     val heatmap = figure.heatmap
@@ -542,20 +543,27 @@ private fun DrawScope.drawCartesian(
                 return@forEachIndexed
             }
             when (trace) {
-                is HeatmapTrace -> drawHeatmap(trace, geometry, heatBitmaps)
-                is BarTrace -> for (i in trace.start.indices) {
-                    if (trace.low[i].isNaN()) continue
-                    val color = Color(trace.pointColors?.getOrNull(i) ?: trace.color)
-                    val rect = if (trace.horizontal) {
-                        Rect(geometry.px(trace.low[i]), geometry.py(trace.end[i]), geometry.px(trace.high[i]), geometry.py(trace.start[i]))
-                    } else {
-                        Rect(geometry.px(trace.start[i]), geometry.py(trace.high[i]), geometry.px(trace.end[i]), geometry.py(trace.low[i]))
+                is HeatmapTrace -> {
+                    drawHeatmap(trace, geometry, heatBitmaps)
+                    drawHeatmapLabels(trace, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText)
+                }
+                is BarTrace -> {
+                    for (i in trace.start.indices) {
+                        if (trace.low[i].isNaN()) continue
+                        val color = Color(trace.pointColors?.getOrNull(i) ?: trace.color)
+                        val rect = if (trace.horizontal) {
+                            Rect(geometry.px(trace.low[i]), geometry.py(trace.end[i]), geometry.px(trace.high[i]), geometry.py(trace.start[i]))
+                        } else {
+                            Rect(geometry.px(trace.start[i]), geometry.py(trace.high[i]), geometry.px(trace.end[i]), geometry.py(trace.low[i]))
+                        }
+                        val normalized = Rect(min(rect.left, rect.right), min(rect.top, rect.bottom), max(rect.left, rect.right), max(rect.top, rect.bottom))
+                        drawRect(color, Offset(normalized.left, normalized.top), Size(normalized.width, normalized.height))
                     }
-                    drawRect(color, Offset(min(rect.left, rect.right), min(rect.top, rect.bottom)), Size(abs(rect.width), abs(rect.height)))
+                    drawBarLabels(trace, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText)
                 }
                 is BoxTrace -> drawBoxes(trace, geometry)
                 is LineTrace -> {
-                    drawLineTrace(trace, previous, geometry)
+                    drawLineTrace(trace, previous, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText)
                     previous = trace
                 }
                 is PieTrace -> Unit
@@ -565,7 +573,192 @@ private fun DrawScope.drawCartesian(
     heatmap?.let { drawColorBar(it, area, measurer, style) }
 }
 
-private fun DrawScope.drawLineTrace(trace: LineTrace, previous: LineTrace?, g: PlotGeometry) {
+private fun textStyle(config: PlotTextConfig, policy: PlotTextPolicy, base: TextStyle, color: Color): TextStyle =
+    base.copy(
+        fontSize = max(config.fontSize ?: base.fontSize.value, policy.minSize).sp,
+        color = config.color?.let(::Color) ?: color,
+    )
+
+private fun textLabel(
+    config: PlotTextConfig,
+    index: Int,
+    fields: Map<String, PlotHoverValue>,
+    customData: List<String?>,
+): String? {
+    val template = config.templateAt(index)
+    val value = if (template != null) formatPlotlyTextTemplate(template, fields, customData) else config.valueAt(index)
+    val plain = value?.let(::plainPlotText) ?: return null
+    val shortened = if (plain.length > 160) plain.take(157) + "..." else plain
+    return shortened.takeIf(String::isNotBlank)
+}
+
+private fun plotValue(value: Double, axis: PlotAxis): PlotHoverValue =
+    PlotHoverValue(axis.label(value), value, axis.type)
+
+private fun labelFields(
+    name: String,
+    x: Double,
+    y: Double,
+    xAxis: PlotAxis,
+    yAxis: PlotAxis,
+    text: String?,
+): Map<String, PlotHoverValue> = buildMap {
+    put("x", plotValue(x, xAxis))
+    put("y", plotValue(y, yAxis))
+    put("name", PlotHoverValue(name))
+    put("fullData.name", PlotHoverValue(name))
+    text?.let { put("text", PlotHoverValue(it)) }
+}
+
+private fun contrastingText(color: Color): Color {
+    fun linear(channel: Float): Float =
+        if (channel <= 0.04045f) channel / 12.92f else ((channel + 0.055f) / 1.055f).pow(2.4f)
+    val luminance = 0.2126f * linear(color.red) + 0.7152f * linear(color.green) + 0.0722f * linear(color.blue)
+    return if (luminance > 0.179f) Color.Black else Color.White
+}
+
+private fun DrawScope.drawLabel(
+    layout: androidx.compose.ui.text.TextLayoutResult,
+    centre: Offset,
+    maxWidth: Float,
+    maxHeight: Float,
+    policy: PlotTextPolicy,
+): Boolean {
+    val fits = layout.size.width <= maxWidth && layout.size.height <= maxHeight
+    if (!fits && policy.mode == "hide") return false
+    drawText(layout, topLeft = centre - Offset(layout.size.width / 2f, layout.size.height / 2f))
+    return true
+}
+
+private fun DrawScope.inside(rect: Rect, size: androidx.compose.ui.unit.IntSize, centre: Offset): Boolean =
+    centre.x - size.width / 2f >= rect.left && centre.x + size.width / 2f <= rect.right &&
+        centre.y - size.height / 2f >= rect.top && centre.y + size.height / 2f <= rect.bottom
+
+private fun DrawScope.drawBarLabels(
+    trace: BarTrace,
+    g: PlotGeometry,
+    measurer: TextMeasurer,
+    baseStyle: TextStyle,
+    policy: PlotTextPolicy,
+    xAxis: PlotAxis,
+    yAxis: PlotAxis,
+    labelColor: Color,
+) {
+    val config = trace.text
+    if (!config.enabled || config.position == "none") return
+    val stride = ((trace.start.size + 599) / 600).coerceAtLeast(1)
+    val gap = 4.dp.toPx()
+    for (i in trace.start.indices step stride) {
+        if (trace.low[i].isNaN()) continue
+        val rawRect = if (trace.horizontal) {
+            Rect(g.px(trace.low[i]), g.py(trace.end[i]), g.px(trace.high[i]), g.py(trace.start[i]))
+        } else {
+            Rect(g.px(trace.start[i]), g.py(trace.high[i]), g.px(trace.end[i]), g.py(trace.low[i]))
+        }
+        val rect = Rect(min(rawRect.left, rawRect.right), min(rawRect.top, rawRect.bottom), max(rawRect.left, rawRect.right), max(rawRect.top, rawRect.bottom))
+        val x = if (trace.horizontal) trace.values[i] else trace.positions[i]
+        val y = if (trace.horizontal) trace.positions[i] else trace.values[i]
+        val value = trace.text.valueAt(i)
+        val fields = labelFields(trace.name, x, y, xAxis, yAxis, value)
+        val label = textLabel(config, i, fields, trace.hover.customDataAt(i)) ?: continue
+        val barColor = Color(trace.pointColors?.getOrNull(i) ?: trace.color)
+        val textStyle = textStyle(config, policy, baseStyle, labelColor)
+        val measured = measurer.measure(label, textStyle)
+        val insideStyle = if (config.color == null) textStyle.copy(color = contrastingText(barColor)) else textStyle
+        val insideLabel = if (config.color == null) measurer.measure(label, insideStyle) else measured
+        val insideFits = insideLabel.size.width + gap * 2 <= rect.width && insideLabel.size.height + gap * 2 <= rect.height
+        val centre = rect.center
+
+        val valueEnd: Float
+        val direction: Float
+        if (trace.horizontal) {
+            val low = g.px(trace.low[i])
+            val high = g.px(trace.high[i])
+            val positive = trace.values[i] >= 0
+            valueEnd = if (positive) high else low
+            val delta = if (positive) high - low else low - high
+            direction = if (delta < 0) -1f else 1f
+        } else {
+            val low = g.py(trace.low[i])
+            val high = g.py(trace.high[i])
+            val positive = trace.values[i] >= 0
+            valueEnd = if (positive) high else low
+            val delta = if (positive) high - low else low - high
+            direction = if (delta < 0) -1f else 1f
+        }
+        val outsideCentre = if (trace.horizontal) {
+            Offset(valueEnd + direction * (measured.size.width / 2f + gap), centre.y)
+        } else {
+            Offset(centre.x, valueEnd + direction * (measured.size.height / 2f + gap))
+        }
+        val outsideFits = inside(g.area, measured.size, outsideCentre)
+        when (config.position) {
+            "inside" -> drawLabel(insideLabel, centre, rect.width - gap * 2, rect.height - gap * 2, policy)
+            "outside" -> if (outsideFits || policy.mode == "show") {
+                drawLabel(measured, outsideCentre, g.area.width, g.area.height, policy)
+            }
+            else -> when {
+                insideFits -> drawLabel(insideLabel, centre, rect.width - gap * 2, rect.height - gap * 2, policy)
+                outsideFits -> drawLabel(measured, outsideCentre, g.area.width, g.area.height, policy)
+                policy.mode == "show" -> drawLabel(measured, outsideCentre, g.area.width, g.area.height, policy)
+            }
+        }
+    }
+}
+
+private fun DrawScope.drawHeatmapLabels(
+    trace: HeatmapTrace,
+    g: PlotGeometry,
+    measurer: TextMeasurer,
+    baseStyle: TextStyle,
+    policy: PlotTextPolicy,
+    xAxis: PlotAxis,
+    yAxis: PlotAxis,
+    labelColor: Color,
+) {
+    val config = trace.text
+    if (!config.enabled) return
+    val rows = trace.z.size
+    val columns = trace.z.firstOrNull()?.size ?: return
+    val sampling = kotlin.math.ceil(kotlin.math.sqrt(rows.toDouble() * columns / 1200.0)).toInt().coerceAtLeast(1)
+    val span = trace.zMax - trace.zMin
+    for (r in 0 until rows step sampling) for (c in 0 until columns step sampling) {
+        val z = trace.z[r][c]
+        if (!z.isFinite()) continue
+        val x = (trace.xEdges[c] + trace.xEdges[c + 1]) / 2
+        val y = (trace.yEdges[r] + trace.yEdges[r + 1]) / 2
+        val index = r * columns + c
+        val rawText = config.valueAt(index)
+        val fields = buildMap {
+            put("x", plotValue(x, xAxis))
+            put("y", plotValue(y, yAxis))
+            put("z", PlotHoverValue(formatNumber(z, 0.0), z, PlotAxisType.Linear))
+            put("name", PlotHoverValue(trace.name))
+            put("fullData.name", PlotHoverValue(trace.name))
+            rawText?.let { put("text", PlotHoverValue(it)) }
+        }
+        val label = textLabel(config, index, fields, trace.hover.customDataAt(index)) ?: continue
+        val a = Offset(g.px(trace.xEdges[c]), g.py(trace.yEdges[r]))
+        val b = Offset(g.px(trace.xEdges[c + 1]), g.py(trace.yEdges[r + 1]))
+        val cell = Rect(min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y))
+        val colour = Color(trace.scale.at(if (span == 0.0) 0.5 else (z - trace.zMin) / span))
+        val foreground = config.color?.let(::Color) ?: contrastingText(colour)
+        val layout = measurer.measure(label, textStyle(config, policy, baseStyle, foreground))
+        drawLabel(layout, cell.center, cell.width - 4.dp.toPx(), cell.height - 2.dp.toPx(), policy)
+    }
+}
+
+private fun DrawScope.drawLineTrace(
+    trace: LineTrace,
+    previous: LineTrace?,
+    g: PlotGeometry,
+    measurer: TextMeasurer,
+    baseStyle: TextStyle,
+    policy: PlotTextPolicy,
+    xAxis: PlotAxis,
+    yAxis: PlotAxis,
+    labelColor: Color,
+) {
     val n = trace.xs.size
     val color = Color(trace.color)
     if (trace.fill != PlotFill.None) {
@@ -613,6 +806,46 @@ private fun DrawScope.drawLineTrace(trace: LineTrace, previous: LineTrace?, g: P
                 val p = Offset(g.px(trace.xs[i]), g.py(trace.ys[i]))
                 if (p.x in g.area.left - radius..g.area.right + radius && p.y in g.area.top - radius..g.area.bottom + radius) drawCircle(Color(colors[i]), radius, p)
             }
+        }
+    }
+    val config = trace.text
+    if (!config.enabled) return
+    val stride = ((n + 399) / 400).coerceAtLeast(1)
+    val labelRadius = if (trace.markers) trace.markerSize.dp.toPx() * 0.375f else 0f
+    val gap = 3.dp.toPx()
+    for (i in 0 until n step stride) {
+        val x = trace.xs[i]
+        val y = trace.ys[i]
+        if (!x.isFinite() || !y.isFinite()) continue
+        val point = Offset(g.px(x), g.py(y))
+        if (!g.area.contains(point)) continue
+        val rawText = config.valueAt(i)
+        val fields = labelFields(trace.name, x, y, xAxis, yAxis, rawText)
+        val label = textLabel(config, i, fields, trace.hover.customDataAt(i)) ?: continue
+        val markerColor = Color(trace.pointColors?.getOrNull(i) ?: trace.color)
+        val position = config.position.split(' ')
+        val vertical = position.firstOrNull() ?: "top"
+        val horizontal = position.getOrNull(1) ?: "center"
+        val textStyle = textStyle(
+            config,
+            policy,
+            baseStyle,
+            if (horizontal == "center" && vertical == "middle" && config.color == null) contrastingText(markerColor) else labelColor,
+        )
+        val layout = measurer.measure(label, textStyle)
+        val dx = when (horizontal) {
+            "left" -> -(labelRadius + gap + layout.size.width / 2f)
+            "right" -> labelRadius + gap + layout.size.width / 2f
+            else -> 0f
+        }
+        val dy = when (vertical) {
+            "top" -> -(labelRadius + gap + layout.size.height / 2f)
+            "bottom" -> labelRadius + gap + layout.size.height / 2f
+            else -> 0f
+        }
+        val labelCentre = point + Offset(dx, dy)
+        if (inside(g.area, layout.size, labelCentre) || policy.mode == "show") {
+            drawLabel(layout, labelCentre, g.area.width, g.area.height, policy)
         }
     }
 }
@@ -787,21 +1020,86 @@ internal fun pieSlices(pie: PieTrace, hidden: Set<Int>): List<Triple<Int, Float,
     }
 }
 
-private fun DrawScope.drawPie(pie: PieTrace, hidden: Set<Int>, g: PlotGeometry, measurer: TextMeasurer, style: TextStyle) {
+private fun DrawScope.drawPie(
+    pie: PieTrace,
+    hidden: Set<Int>,
+    g: PlotGeometry,
+    measurer: TextMeasurer,
+    style: TextStyle,
+    policy: PlotTextPolicy,
+    labelColor: Color,
+) {
     val radius = min(size.width, size.height) / 2 - 8.dp.toPx()
     if (radius <= 0) return
     val centre = Offset(size.width / 2, size.height / 2)
     g.area = Rect(centre.x - radius, centre.y - radius, centre.x + radius, centre.y + radius)
     val total = pie.values.indices.filter { it !in hidden && pie.values[it] > 0 }.sumOf { pie.values[it] }
     val ring = radius * (1 - pie.hole)
+    var labelsSeen = 0
     for ((i, start, sweep) in pieSlices(pie, hidden)) {
         val r = radius - ring / 2
-        drawArc(Color(pie.colors[i]), start, sweep, false, Offset(centre.x - r, centre.y - r), Size(r * 2, r * 2), style = Stroke(ring))
-        if (sweep > 14) {
-            val mid = Math.toRadians((start + sweep / 2).toDouble())
-            val label = measurer.measure(formatNumber(pie.values[i] / total * 100, 0.1) + "%", style.copy(color = Color.White))
-            val at = Offset(centre.x + (r * kotlin.math.cos(mid)).toFloat(), centre.y + (r * kotlin.math.sin(mid)).toFloat())
-            drawText(label, topLeft = at - Offset(label.size.width / 2f, label.size.height / 2f))
+        val sliceColor = Color(pie.colors[i])
+        drawArc(sliceColor, start, sweep, false, Offset(centre.x - r, centre.y - r), Size(r * 2, r * 2), style = Stroke(ring))
+        if (labelsSeen++ >= 400) continue
+        val fraction = pie.values[i] / total
+        val percent = formatNumber(fraction * 100, 0.1) + "%"
+        val config = pie.text
+        val rawText = config.valueAt(i)
+        val fields = buildMap {
+            put("label", PlotHoverValue(pie.labels.getOrElse(i) { "" }))
+            put("value", PlotHoverValue(formatNumber(pie.values[i], 0.0), pie.values[i], PlotAxisType.Linear))
+            put("percent", PlotHoverValue(percent, fraction))
+            put("name", PlotHoverValue(pie.name))
+            put("fullData.name", PlotHoverValue(pie.name))
+            rawText?.let { put("text", PlotHoverValue(it)) }
+        }
+        val label = if (config.enabled) {
+            if (config.templateAt(i) != null) {
+                textLabel(config, i, fields, pie.hover.customDataAt(i))
+            } else {
+                config.info.mapNotNull { item ->
+                    when (item) {
+                        "label" -> pie.labels.getOrNull(i)
+                        "value" -> formatNumber(pie.values[i], 0.0)
+                        "percent" -> percent
+                        "text" -> rawText
+                        else -> null
+                    }
+                }.joinToString("\n").takeIf(String::isNotBlank)
+            }
+        } else if (sweep > 14f) percent else null
+        if (label.isNullOrBlank() || (config.enabled && config.position == "none")) continue
+        val mid = Math.toRadians((start + sweep / 2).toDouble())
+        val chord = 2f * radius * kotlin.math.sin(Math.toRadians(min(sweep, 180f).toDouble() / 2)).toFloat()
+        val measureStyle = textStyle(config, policy, style, labelColor)
+        val initialLayout = measurer.measure(label, measureStyle)
+        val insideFits = initialLayout.size.width + 4.dp.toPx() <= chord &&
+            initialLayout.size.height + 2.dp.toPx() <= max(ring, 18.dp.toPx())
+        val outside = when (config.position) {
+            "inside" -> false
+            "outside" -> true
+            else -> !insideFits
+        }
+        val foreground = if (config.color != null) Color(config.color) else if (outside) labelColor else contrastingText(sliceColor)
+        val finalStyle = textStyle(config, policy, style, foreground)
+        val measured = if (finalStyle == measureStyle) initialLayout else measurer.measure(label, finalStyle)
+        val insideAt = Offset(centre.x + (r * kotlin.math.cos(mid)).toFloat(), centre.y + (r * kotlin.math.sin(mid)).toFloat())
+        val outsideAt = Offset(
+            centre.x + ((radius + 2.dp.toPx() + measured.size.height / 2f) * kotlin.math.cos(mid)).toFloat(),
+            centre.y + ((radius + 2.dp.toPx() + measured.size.height / 2f) * kotlin.math.sin(mid)).toFloat(),
+        )
+        val canvas = Rect(0f, 0f, size.width, size.height)
+        if (outside) {
+            if (inside(canvas, measured.size, outsideAt) || policy.mode == "show") {
+                val edge = Offset(
+                    centre.x + (radius * kotlin.math.cos(mid)).toFloat(),
+                    centre.y + (radius * kotlin.math.sin(mid)).toFloat(),
+                )
+                drawLine(sliceColor.copy(alpha = 0.7f), edge, outsideAt, 1.dp.toPx())
+                drawLabel(measured, outsideAt, canvas.width, canvas.height, policy)
+            }
+        } else {
+            drawLabel(measured, insideAt, chord, max(ring, 18.dp.toPx()), policy)
         }
     }
 }

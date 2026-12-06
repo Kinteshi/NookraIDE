@@ -3794,6 +3794,27 @@ and date formatting, and pie-row aggregation. The full app suite passed 486 test
 `assembleDebug` succeeded, and `git diff --check` passed. No tablet UI check or guest/app installation was done; the
 latest listed CI run is on an earlier commit and there is no matching run for these local changes.
 
+## 101. Native Plotly labels and text (G49; 12-06; done locally)
+
+Native bars and heatmaps now draw `text`, `texttemplate` and generated Plotly Express `text_auto` output. Scatter
+labels render when `mode` includes `text`; pie labels support `textinfo`, templates and inside/outside/auto placement.
+Templates reuse G48's bounded, non-executable formatter for numeric/date data, names, text and custom data.
+`uniformtext` hide/show and minimum size, scalar text-font color/size, mark-aware contrast and fit decisions are
+handled in the native canvas renderer. Labels are drawn directly on Canvas, not composed as per-point UI; render work
+is bounded to 600 bars, 1,200 sampled heatmap cells, and 400 scatter or pie labels.
+
+Unsupported template fields/syntax, per-point placement, unsupported text-font styling and invalid uniform-text
+policies retain the plotly.js fallback with a reason. Dense labels that cannot fit are hidden under the hide policy;
+auto placement moves labels outside marks when possible. Pie label arrays retain the first source row when Plotly
+aggregates duplicate labels, matching the existing hover mapping.
+
+**Found on second pass:** the prior native-support test deliberately treated the existing `bar_text` Plotly Express
+fixture as unsupported. It now verifies the generated `%{y}` template is accepted, alongside scatter, heatmap and pie
+label parsing and explicit fallback cases. **Tests:** 488 app tests (486 passed, 2 skipped), `assembleDebug`, 156
+daemon/protocol tests, Clippy and `git diff --check` passed. Clippy reports four pre-existing warnings in
+`tmpdir.rs` and `lib.rs`. No tablet UI check or guest/app installation was done; the latest listed CI run is on an
+earlier commit and there is no matching run for these local changes.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3829,7 +3850,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | **14. Native Plotly follow-ups** (research, 98) | G50 | Done in 99 | M | Honest capability/fallback reporting, supported interaction config, identity/revision-based state across updates and expanded view; template defaults remain scoped for later fidelity work |
 | | G47 | Done in 99 | M | On-demand expanded toolbar for zoom/pan/rectangle zoom, autoscale and reset; fixed axes, scroll arbitration, keyboard-accessible controls excluded from PNG export |
 | | G48 | Done in 100 | L | Closest/x/y/unified/off hover; trace-specific hover-info and supported Express templates/customdata with bounded numeric/date formatting; unsupported semantics retain plotly.js |
-| | G49 | – | L | **Next:** native bar/heatmap labels, then scatter/pie text; generated `text_auto` attributes, placement, contrast and fit policy; depends on formatter from G48 |
+| | G49 | Done in 101 | L | Native bar/heatmap/scatter/pie labels, generated `text_auto` attributes, text templates and info, placement, contrast, fit policy; reuses G48's formatter |
 | | G52 | – | L | **Next:** scientific fidelity: tick units/values, aspect/axis constraints and shared colour limits, marker size/symbol/opacity and error bars; use G50's support policy |
 | | G51 | – | L | Box/lasso/click selection for supported traces, original point IDs and selected styling; depends on G47 modes and G50 identity/state; local use needs no kernel |
 | | G53 | – | L+ | Later, select scope: facets/subplots/additional axes, annotations/reference lines and range selectors; retain WebView until supported |

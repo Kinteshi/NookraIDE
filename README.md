@@ -72,8 +72,9 @@ In current source builds, ordinary Markdown previews are drawn natively and foll
 Previews that need HTML rendering keep the WebView. Supported Plotly notebook outputs are interactive native charts.
 Use the output's **Open in plot viewer** action for a full-screen chart, then **Share** to send its current view as a PNG.
 Native hover honors closest, x/y and unified modes, off, and supported hover-info/templates with custom data and
-numeric/date formatting. Figures needing unsupported chart or hover behavior are still shown with plotly.js in the
-notebook, with the reason shown beside the fallback.
+numeric/date formatting. Native bar, heatmap, scatter and pie labels support common Plotly text templates, placement,
+and readable mark contrast; dense labels are bounded and fitted to the chart. Figures needing unsupported chart,
+hover or label behavior are still shown with plotly.js in the notebook, with the reason shown beside the fallback.
 
 ## Updating
 

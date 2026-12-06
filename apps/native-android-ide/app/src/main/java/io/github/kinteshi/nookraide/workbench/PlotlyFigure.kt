@@ -22,7 +22,7 @@ import kotlin.math.roundToLong
 /*
  * A Plotly figure (`application/vnd.plotly.v1+json`) read into what the native chart draws: one cartesian plot of
  * scatter, bar, histogram, box and heatmap traces, or one pie. Anything else (subplots, 3D, maps, annotations,
- * animations, error bars, text on the marks...) is left to plotly.js: [plotlyFigure] returns null for it.
+ * animations, error bars and unsupported text semantics) is left to plotly.js: [plotlyFigure] returns null for it.
  */
 
 enum class PlotAxisType { Linear, Log, Date, Category }
@@ -51,6 +51,7 @@ sealed class PlotTrace {
     /** `visible: "legendonly"`: in the legend, switched off. */
     abstract val hidden: Boolean
     var hover: PlotHoverConfig = PlotHoverConfig()
+    var text: PlotTextConfig = PlotTextConfig()
 }
 
 enum class PlotHoverMode { Closest, X, Y, XUnified, YUnified, Off }
@@ -65,6 +66,21 @@ data class PlotHoverConfig(
     fun textAt(index: Int): String? = text?.getOrNull(index) ?: text?.singleOrNull()
     fun customDataAt(index: Int): List<String?> = customData?.getOrNull(index) ?: customData?.singleOrNull().orEmpty()
 }
+
+data class PlotTextConfig(
+    val enabled: Boolean = false,
+    val templates: List<String?>? = null,
+    val values: List<String?>? = null,
+    val position: String = "auto",
+    val info: Set<String> = emptySet(),
+    val fontSize: Float? = null,
+    val color: Int? = null,
+) {
+    fun templateAt(index: Int): String? = templates?.getOrNull(index) ?: templates?.singleOrNull()
+    fun valueAt(index: Int): String? = values?.getOrNull(index) ?: values?.singleOrNull()
+}
+
+data class PlotTextPolicy(val mode: String = "hide", val minSize: Float = 0f)
 
 class LineTrace(
     override val name: String,
@@ -161,6 +177,7 @@ class PlotFigure(
     private val categoryX: Boolean = false,
     val interaction: PlotInteractionConfig = PlotInteractionConfig(),
     val hoverMode: PlotHoverMode = PlotHoverMode.Closest,
+    val textPolicy: PlotTextPolicy = PlotTextPolicy(),
 ) {
     /**
      * Places bars and boxes among the traces not [hidden], as Plotly leaves legend-only traces out of stacks and
@@ -364,12 +381,133 @@ private fun hoverCustomData(element: JsonElement?): List<List<String?>>? {
     return List(rows) { row -> List(columns) { column -> values.string(row * columns + column) } }
 }
 
-private fun hoverConfig(trace: JsonObject): PlotHoverConfig = PlotHoverConfig(
-    info = trace.str("hoverinfo"),
-    templates = hoverTemplates(trace.get("hovertemplate")),
-    text = hoverTextValues(trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull) ?: trace.get("text")),
-    customData = hoverCustomData(trace.get("customdata")),
-)
+private fun hoverConfig(trace: JsonObject, textValues: List<String?>? = null): PlotHoverConfig {
+    val hoverText = trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull)
+    return PlotHoverConfig(
+        info = trace.str("hoverinfo"),
+        templates = hoverTemplates(trace.get("hovertemplate")),
+        text = textValues ?: hoverTextValues(hoverText ?: trace.get("text")),
+        customData = hoverCustomData(trace.get("customdata")),
+    )
+}
+
+private fun textPolicy(layout: JsonObject): PlotTextPolicy? {
+    val uniform = layout.obj("uniformtext") ?: return if (layout.has("uniformtext") && nonEmpty(layout.get("uniformtext"))) null else PlotTextPolicy()
+    if (uniform.keySet().any { it !in setOf("mode", "minsize") }) return null
+    val modeValue = uniform.get("mode")
+    if (modeValue != null && !modeValue.isJsonNull &&
+        (!modeValue.isJsonPrimitive || !modeValue.asJsonPrimitive.isString)
+    ) return null
+    val mode = uniform.str("mode") ?: "hide"
+    if (mode !in setOf("hide", "show")) return null
+    val sizeValue = uniform.get("minsize")
+    if (sizeValue != null && !sizeValue.isJsonNull && sizeValue.asDoubleOrNull() == null) return null
+    val minSize = sizeValue?.asDoubleOrNull()?.toFloat() ?: 12f
+    if (!minSize.isFinite() || minSize !in 1f..72f) return null
+    return PlotTextPolicy(mode, minSize)
+}
+
+private fun validTextData(element: JsonElement?): Boolean = when {
+    element == null || element.isJsonNull || element.isJsonPrimitive -> true
+    element.isJsonArray -> element.asJsonArray.all(::validTextData)
+    element.isJsonObject -> element.asJsonObject.has("dtype") && element.asJsonObject.has("bdata")
+    else -> false
+}
+
+private fun plotTextConfigReason(trace: JsonObject, type: String): String? {
+    if (trace.has("text") && !validTextData(trace.get("text"))) return "Text data must be a scalar, an array, or a Plotly typed array."
+    val templates = hoverTemplates(trace.get("texttemplate"))
+    if (trace.has("texttemplate") && templates == null) return "This text-template value is not supported."
+    if (templates?.any { it != null && !validHoverTemplate(it) } == true) return "This text-template syntax is not supported."
+    if (templates?.filterNotNull()?.any { Regex("""(?i)</?extra""").containsMatchIn(it) } == true) {
+        return "Hover-only extra sections are not supported in visible text templates."
+    }
+    val fields = when (type) {
+        "scatter", "scattergl", "bar" -> setOf("x", "y", "text", "name", "fullData.name", "customdata")
+        "heatmap" -> setOf("x", "y", "z", "text", "name", "fullData.name", "customdata")
+        "pie" -> setOf("label", "value", "percent", "text", "name", "fullData.name", "customdata")
+        else -> emptySet()
+    }
+    val referenced = templates.orEmpty().filterNotNull().flatMap(::hoverTemplateFields)
+    referenced.firstOrNull { field ->
+        val base = if (field.startsWith("customdata[")) "customdata" else field
+        base !in fields
+    }?.let { return "Text-template field '$it' is not supported for '$type' traces." }
+    if (referenced.any { it == "text" } && trace.get("text")?.isJsonNull != false) {
+        return "Text template references missing text data."
+    }
+    if (referenced.any { it == "customdata" || it.startsWith("customdata[") } &&
+        trace.get("customdata")?.isJsonNull != false
+    ) return "Text template references missing custom data."
+
+    val position = trace.get("textposition")
+    if (position != null && !position.isJsonNull) {
+        if (!position.isJsonPrimitive || !position.asJsonPrimitive.isString) return "Per-point text positions are not supported."
+        val valid = when (type) {
+            "scatter", "scattergl" -> setOf(
+                "top left", "top center", "top right", "middle left", "middle center", "middle right",
+                "bottom left", "bottom center", "bottom right",
+            )
+            "bar" -> setOf("inside", "outside", "auto", "none")
+            "pie" -> setOf("inside", "outside", "auto", "none")
+            "heatmap" -> setOf("middle center")
+            else -> emptySet()
+        }
+        if (position.asString !in valid) return "Text position '${position.asString}' is not supported for '$type' traces."
+    }
+    val textInfo = trace.str("textinfo")
+    if (type == "pie" && textInfo != null) {
+        val allowed = setOf("label", "value", "percent", "text", "none")
+        val tokens = textInfo.split('+')
+        if (tokens.isEmpty() || tokens.any { it !in allowed } || ("none" in tokens && tokens.size > 1)) {
+            return "Pie text info '$textInfo' is not supported."
+        }
+    } else if (trace.has("textinfo") && type != "pie") {
+        return "Text info is only supported for pie traces."
+    }
+    val textFont = trace.obj("textfont")
+    if (trace.has("textfont") && textFont == null && nonEmpty(trace.get("textfont"))) return "This text-font value is not supported."
+    if (textFont != null) {
+        if (textFont.keySet().any { it !in setOf("color", "size") }) return "Text-font styling beyond color and size is not supported."
+        val color = textFont.get("color")
+        if (color != null && !color.isJsonNull &&
+            (!color.isJsonPrimitive || !color.asJsonPrimitive.isString || parsePlotColor(color.asString) == null)
+        ) return "Per-point or unsupported text-font colors are not supported."
+        val size = textFont.get("size")?.asDoubleOrNull()
+        if (textFont.has("size") && (size == null || !size.isFinite() || size !in 6.0..48.0)) {
+            return "Text-font size must be between 6 and 48."
+        }
+    }
+    if (trace.has("textangle") && trace.get("textangle")?.asDoubleOrNull() != 0.0) return "Rotated text labels are not supported."
+    if (listOf("insidetextanchor", "outsidetextfont").any { nonEmpty(trace.get(it)) }) {
+        return "Custom text-label anchoring or outside styling is not supported."
+    }
+    return null
+}
+
+private fun plotTextConfig(trace: JsonObject, type: String, values: List<String?>? = hoverTextValues(trace.get("text"))): PlotTextConfig {
+    val mode = trace.str("mode") ?: ""
+    val enabled = when (type) {
+        "scatter", "scattergl" -> "text" in mode
+        "heatmap" -> trace.has("text") || trace.has("texttemplate")
+        "pie" -> trace.has("text") || trace.has("texttemplate") || trace.has("textinfo") || trace.has("textposition")
+        else -> trace.has("text") || trace.has("texttemplate")
+    }
+    val textFont = trace.obj("textfont")
+    return PlotTextConfig(
+        enabled = enabled,
+        templates = hoverTemplates(trace.get("texttemplate")),
+        values = values,
+        position = trace.str("textposition") ?: when (type) {
+            "scatter", "scattergl" -> "top center"
+            "bar", "pie" -> "auto"
+            else -> "middle center"
+        },
+        info = trace.str("textinfo")?.split('+')?.toSet() ?: if (type == "pie") setOf("percent") else emptySet(),
+        fontSize = textFont?.get("size")?.asDoubleOrNull()?.toFloat(),
+        color = textFont?.get("color")?.asStringOrNull()?.let(::parsePlotColor),
+    )
+}
 
 /**
  * Returns a user-readable reason when native rendering would ignore a meaningful layout/configuration feature.
@@ -380,6 +518,7 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
         ?: return "The figure has no Plotly data array."
     val layout = figure.obj("layout") ?: JsonObject()
     val hoverMode = hoverMode(layout) ?: return "This hover mode is not supported."
+    if (textPolicy(layout) == null) return "This uniform-text policy is not supported."
     if (nonEmpty(layout.get("hoverlabel"))) return "Custom hover-label styling is not supported."
     if (figure.get("frames")?.let { it.isJsonArray && it.asJsonArray.size() > 0 } == true) return "Animation frames are not supported."
     UNSUPPORTED_LAYOUT.firstOrNull { nonEmpty(layout.get(it)) }?.let { return "Layout '$it' is not supported." }
@@ -461,18 +600,15 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
         if (customDataElement != null && !customDataElement.isJsonNull && !customDataElement.isJsonArray &&
             !(customDataElement.isJsonObject && customDataElement.asJsonObject.has("dtype") && customDataElement.asJsonObject.has("bdata"))
         ) return "Custom hover data must be an array."
-        if (trace.has("texttemplate") && trace.str("texttemplate").orEmpty().isNotEmpty()) return "Text labels are not supported yet."
+        plotTextConfigReason(trace, type)?.let { return it }
         when (type) {
             "scatter", "scattergl" -> {
-                val mode = trace.str("mode") ?: "lines+markers"
-                if ("text" in mode) return "Scatter text labels are not supported yet."
                 if (trace.str("fill") !in setOf(null, "none", "tozeroy", "tonexty")) return "This scatter fill mode is not supported."
                 if (trace.has("stackgroup")) return "Stacked scatter traces are not supported."
                 if (trace.obj("line")?.str("shape") !in setOf(null, "linear")) return "This scatter line shape is not supported."
                 if (trace.obj("marker")?.get("size")?.let { !it.isJsonPrimitive } == true) return "Per-point marker sizes are not supported."
             }
             "bar" -> {
-                if (trace.has("text") && trace.str("textposition") != "none" && trace.get("text")?.isJsonNull == false) return "Bar text labels are not supported yet."
                 if (trace.has("base") || trace.has("width") || trace.has("offset")) return "Custom bar geometry is not supported."
                 barOrientations += trace.str("orientation") ?: "v"
             }
@@ -489,7 +625,7 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
                 if (trace.str("boxpoints") in setOf("all", "suspectedoutliers")) return "Individual box-plot points are not supported."
                 if (trace.has("hovertext") || trace.has("text")) return "Per-sample box-plot hover text is not supported."
             }
-            "heatmap" -> if (!trace.has("z") || trace.has("text")) return "Heatmap text labels are not supported yet."
+            "heatmap" -> if (!trace.has("z")) return "Heatmap traces need z values."
             "pie" -> if (!trace.has("values")) return "Pie traces need values."
         }
     }
@@ -510,6 +646,7 @@ fun plotlyFigure(figure: JsonObject): PlotFigure? = runCatching { readFigure(fig
 private fun readFigure(figure: JsonObject): PlotFigure? {
     if (!plotlyNativeSupported(figure)) return null
     val layout = figure.obj("layout") ?: JsonObject()
+    val textPolicy = textPolicy(layout) ?: return null
     val template = layout.obj("template")
     val colorway = (layout.get("colorway") ?: template?.obj("layout")?.get("colorway"))
         ?.takeIf(JsonElement::isJsonArray)?.asJsonArray?.mapNotNull { parsePlotColor(it.asStringOrNull()) }
@@ -534,7 +671,10 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val values = sums.values.toDoubleArray()
         val explicit = trace.obj("marker")?.get("colors")?.let(Values::of)
         val colors = IntArray(labels.size) { i -> explicit?.string(firstRow.getValue(labels[i]))?.let(::parsePlotColor) ?: colorway[i % colorway.size] }
-        val sourceHover = hoverConfig(trace)
+        val sourceTextValues = hoverTextValues(trace.get("text"))
+        val sourceHoverText = trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull)?.let(::hoverTextValues) ?: sourceTextValues
+        val sourceHover = hoverConfig(trace, sourceHoverText)
+        val sourceText = plotTextConfig(trace, "pie", sourceTextValues)
         fun perSliceText(items: List<String?>?): List<String?>? = items?.let { source ->
             if (source.size <= 1) source else labels.map { label -> source.getOrNull(firstRow.getValue(label)) }
         }
@@ -544,6 +684,10 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             PlotAxis(PlotAxisType.Linear, null, emptyList(), null, false),
             listOf(PieTrace(plainPlotText(trace.str("name").orEmpty()), true, trace.str("visible") == "legendonly", labels, values, colors, (trace.get("hole")?.asDoubleOrNull() ?: 0.0).toFloat())
                 .also {
+                    it.text = sourceText.copy(
+                        templates = perSliceText(sourceText.templates),
+                        values = perSliceText(sourceText.values),
+                    )
                     it.hover = sourceHover.copy(
                         templates = perSliceText(sourceHover.templates),
                         text = perSliceText(sourceHover.text),
@@ -555,6 +699,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             showLegendSetting ?: true,
             layout.get("height")?.asDoubleOrNull()?.toInt(),
             hoverMode = hoverMode(layout) ?: PlotHoverMode.Closest,
+            textPolicy = textPolicy,
         )
     }
 
@@ -604,6 +749,11 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val pointColors = marker?.get("color")?.takeIf { !it.isJsonPrimitive }?.let { pointColors(Values.of(it), scale) }
         val hoverText = (trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull) ?: trace.get("text"))?.let(Values::of)
             ?.let { v -> List(v.size) { v.string(it) } }
+        val visibleText = if (trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull) != null) {
+            hoverTextValues(trace.get("text"))
+        } else {
+            hoverText
+        }
         when (type) {
             "scatter", "scattergl" -> {
                 val count = Values.size(trace.get("y") ?: trace.get("x"))
@@ -626,7 +776,10 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                     fill = fill,
                     fillColor = trace.str("fillcolor")?.let(::parsePlotColor) ?: withAlpha(base, 0.5f),
                     hoverText = hoverText,
-                ).also { it.hover = hoverConfig(trace) }
+                ).also {
+                    it.hover = hoverConfig(trace, hoverText)
+                    it.text = plotTextConfig(trace, type, visibleText)
+                }
             }
             "bar" -> {
                 val horizontal = trace.str("orientation") == "h"
@@ -635,7 +788,10 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 val value = if (horizontal) xs(trace, count) else ys(trace, count)
                 val n = min(position.size, value.size)
                 read += BarTrace(name, base, legend, hidden, horizontal, position.copyOf(n), value.copyOf(n), pointColors, hoverText)
-                    .also { it.hover = hoverConfig(trace) }
+                    .also {
+                        it.hover = hoverConfig(trace, hoverText)
+                        it.text = plotTextConfig(trace, type, visibleText)
+                    }
             }
             "histogram" -> {
                 val horizontal = trace.has("y")
@@ -669,7 +825,10 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                     edges(if (trace.has("x")) xs(trace, columns) else DoubleArray(columns) { it.toDouble() }, columns),
                     edges(if (trace.has("y")) ys(trace, rows) else DoubleArray(rows) { it.toDouble() }, rows),
                     z, heatScale, zMin, zMax,
-                ).also { it.hover = hoverConfig(trace) }
+                ).also {
+                    it.hover = hoverConfig(trace, hoverText)
+                    it.text = plotTextConfig(trace, type, visibleText)
+                }
             }
         }
     }
@@ -708,6 +867,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             scrollZoom = figure.obj("config")?.get("scrollZoom")?.asBooleanOrNull() == true,
         ),
         hoverMode = hoverMode(layout) ?: PlotHoverMode.Closest,
+        textPolicy = textPolicy,
     ).also { plot -> plot.arrange(plot.traces.indices.filter { plot.traces[it].hidden }.toSet()) }
 }
 
@@ -1297,6 +1457,14 @@ internal fun formatPlotlyHoverTemplate(
     }.joinToString("\n")
     return plainPlotText(rendered).split('\n').map(String::trim).filter(String::isNotEmpty)
 }
+
+internal fun formatPlotlyTextTemplate(
+    template: String,
+    fields: Map<String, PlotHoverValue>,
+    customData: List<String?>,
+): String? = formatPlotlyHoverTemplate(template, fields, customData)
+    ?.joinToString("\n")
+    ?.take(512)
 
 private fun formatPlotlyHoverNumber(value: Double, spec: String): String? {
     val match = Regex("""^\$?(,?)(?:\.(\d{1,2}))?([fFeEgG%sS]?)$""").matchEntire(spec) ?: return null

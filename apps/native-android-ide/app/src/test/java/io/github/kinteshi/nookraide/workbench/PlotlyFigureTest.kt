@@ -221,13 +221,80 @@ class PlotlyFigureTest {
 
     @Test
     fun leavesWhatItCannotDrawToPlotlyJs() {
-        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "bar_text", "error_bars", "violin", "bubble", "heatmap")) {
+        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "error_bars", "violin", "bubble", "heatmap")) {
             assertFalse(name, plotlyNativeSupported(json(name)))
             assertNull(name, plotlyFigure(json(name)))
         }
-        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4")) {
+        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4")) {
             assertTrue("$name: ${plotlyNativeSupportReason(json(name))}", plotlyNativeSupported(json(name)))
         }
+    }
+
+    @Test
+    fun supportsNativeTextForBarsScatterHeatmapsAndPie() {
+        val bar = plotlyFigure(json("bar_text"))!!.traces.single() as BarTrace
+        assertTrue(bar.text.enabled)
+        assertEquals("%{y}", bar.text.templateAt(0))
+        assertEquals("auto", bar.text.position)
+
+        val scatterJson = JsonParser.parseString(
+            """{"data":[{"type":"scatter","mode":"markers+text","x":[1,2],"y":[3,4],"text":["one","two"],"textposition":"bottom right","textfont":{"size":16,"color":"#fff"}}]}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(scatterJson))
+        val scatter = plotlyFigure(scatterJson)!!.traces.single() as LineTrace
+        assertTrue(scatter.text.enabled)
+        assertEquals("two", scatter.text.valueAt(1))
+        assertEquals("bottom right", scatter.text.position)
+        assertEquals(16f, scatter.text.fontSize)
+        assertEquals(0xFFFFFFFF.toInt(), scatter.text.color)
+
+        val heatmapJson = JsonParser.parseString(
+            """{"data":[{"type":"heatmap","z":[[1,2],[3,4]],"text":[["a","b"],["c","d"]],"texttemplate":"%{text}: %{z:.0f}"}],"layout":{"uniformtext":{"mode":"show","minsize":10}}}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(heatmapJson))
+        val heatmap = plotlyFigure(heatmapJson)!!
+        val heatTrace = heatmap.traces.single() as HeatmapTrace
+        assertTrue(heatTrace.text.enabled)
+        assertEquals("%{text}: %{z:.0f}", heatTrace.text.templateAt(0))
+        assertEquals(PlotTextPolicy("show", 10f), heatmap.textPolicy)
+
+        val pieJson = JsonParser.parseString(
+            """{"data":[{"type":"pie","labels":["a","b"],"values":[1,3],"text":["first","second"],"textinfo":"label+percent+text","textposition":"outside"}]}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(pieJson))
+        val pie = plotlyFigure(pieJson)!!.pie!!
+        assertTrue(pie.text.enabled)
+        assertEquals(setOf("label", "percent", "text"), pie.text.info)
+        assertEquals("second", pie.text.valueAt(1))
+        assertEquals("outside", pie.text.position)
+    }
+
+    @Test
+    fun visibleTextTemplatesReuseBoundedHoverFormattingAndRejectUnsupportedSemantics() {
+        assertEquals(
+            "1,234.5",
+            formatPlotlyTextTemplate(
+                "%{y:,.1f}",
+                mapOf("y" to PlotHoverValue("1234.5", 1234.5, PlotAxisType.Linear)),
+                emptyList(),
+            ),
+        )
+        val unsupportedPosition = JsonParser.parseString(
+            """{"data":[{"type":"bar","x":["a"],"y":[1],"text":["one"],"textposition":"left"}]}""",
+        ).asJsonObject
+        assertEquals("Text position 'left' is not supported for 'bar' traces.", plotlyNativeSupportReason(unsupportedPosition))
+        val missingCustomData = JsonParser.parseString(
+            """{"data":[{"type":"scatter","mode":"text","x":[1],"y":[2],"texttemplate":"%{customdata[0]}"}]}""",
+        ).asJsonObject
+        assertEquals("Text template references missing custom data.", plotlyNativeSupportReason(missingCustomData))
+        val unsupportedPolicy = JsonParser.parseString(
+            """{"data":[{"type":"bar","x":["a"],"y":[1]}],"layout":{"uniformtext":{"mode":"hide","minsize":12,"family":"serif"}}}""",
+        ).asJsonObject
+        assertEquals("This uniform-text policy is not supported.", plotlyNativeSupportReason(unsupportedPolicy))
+        val invalidText = JsonParser.parseString(
+            """{"data":[{"type":"bar","x":["a"],"y":[1],"text":{"label":"one"}}]}""",
+        ).asJsonObject
+        assertEquals("Text data must be a scalar, an array, or a Plotly typed array.", plotlyNativeSupportReason(invalidText))
     }
 
     @Test
