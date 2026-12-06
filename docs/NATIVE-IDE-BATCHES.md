@@ -3747,6 +3747,32 @@ and no tablet interaction in this research batch. Rechecked the required app tes
 existing report: 477 tests, 475 passed, 2 skipped), 156 Rust tests and Clippy (four existing warnings). Latest successful
 listed CI is on `958917b`; later local batches have no matching CI run. G47-G55 are registered, not implemented.
 
+## 99. Native Plotly compatibility and compact interactions (12-06; done locally)
+
+Implemented G50 with G47. The renderer now reports a concise reason beside the plotly.js fallback when the native
+capability gate rejects a figure or the native parser cannot read it. The manual plotly.js view remains available;
+unsupported drag modes, linked/fixed-aspect axes, axis range widgets, multiple axes, and axis/legend-specific revisions
+do not silently appear native. Figures using `scaleanchor` (including the saved heatmap fixture) now deliberately use
+plotly.js until equal-aspect geometry is implemented under G52.
+
+Native charts now honor `staticPlot`, `scrollZoom`, supported `dragmode` values, axis `fixedrange`, and top-level
+`uirevision`. A bounded per-notebook state cache keys state by cell/output; inline and expanded charts share zoom,
+legend visibility, and interaction mode. A changed or missing `uirevision` resets zoom/legend state; a stable revision
+preserves ranges and remaps hidden traces by `uid` (with a conservative fallback identity).
+
+The expanded viewer has an on-demand menu for zoom in/out, pan, rectangle zoom, autoscale and reset. The active pan or
+box-zoom mode remains labeled. Inline chart dragging continues to scroll the notebook until an expanded interaction is
+selected; pinch, tap inspection and contextual reset remain. Fixed axes do not change during zoom/pan, autoscale ignores
+explicit axis ranges, and the menu stays in the viewer header outside the captured PNG chart layer. Static plots and
+pie charts do not expose inapplicable interaction controls.
+
+**Tests:** 15 `PlotlyFigureTest` cases cover support reasons, configuration, state revision/trace identity, fixed axes
+and autoscale; `NotebookViewTest` verifies the WebView-only fallback and explanation. The full app suite passed
+482 tests (480 passed, 2 opt-in tests skipped), and `assembleDebug` succeeded. Daemon/protocol tests: 156 passed.
+Clippy completed with four pre-existing warnings (`tmpdir.rs` iterator use and `lib.rs` casts).
+`git diff --check` passed. No tablet UI check or guest/app installation was done. The latest listed CI success remains
+on `958917b`; these local changes have no matching CI run.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3779,9 +3805,9 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | **13. Fewer WebViews** (user, 12-05) | G44 | done (92) | L | Plotly figures drawn natively; plotly.js stays for what isn't drawn natively. Tablet check completed in batch 97 (A22) |
 | | G46 | Done in 94 | S–M | Native Plotly charts open full screen in the plot viewer and export as PNG |
 | | G45 | Done in 94 | S–M | Plain Markdown file preview uses the cells' native renderer; HTML fallback remains |
-| **14. Native Plotly follow-ups** (research, 98) | G50 | – | M | **First:** honest capability/fallback reporting, relevant config/template defaults, identity/revision-based interaction state across updates and expanded view; prerequisite for promising parity |
-| | G47 | – | M | **First, with G50:** minimal inline controls; on-demand expanded toolbar for zoom/pan/rectangle zoom, autoscale and reset, fixed axes, scroll arbitration, accessible controls excluded from PNG export |
-| | G48 | – | L | **Next:** closest/x/y/unified/off hover; Express templates/customdata, common numeric/date formatting and touch/pen inspection; shared formatter with G49 |
+| **14. Native Plotly follow-ups** (research, 98) | G50 | Done in 99 | M | Honest capability/fallback reporting, supported interaction config, identity/revision-based state across updates and expanded view; template defaults remain scoped for later fidelity work |
+| | G47 | Done in 99 | M | On-demand expanded toolbar for zoom/pan/rectangle zoom, autoscale and reset; fixed axes, scroll arbitration, keyboard-accessible controls excluded from PNG export |
+| | G48 | Batch 100 | L | **Selected next:** closest/x/y/unified/off hover; Express templates/customdata, common numeric/date formatting and touch/pen inspection; shared formatter with G49 |
 | | G49 | – | L | **Next:** native bar/heatmap labels, then scatter/pie text; generated `text_auto` attributes, placement, contrast and fit policy; depends on formatter from G48 |
 | | G52 | – | L | **Next:** scientific fidelity: tick units/values, aspect/axis constraints and shared colour limits, marker size/symbol/opacity and error bars; use G50's support policy |
 | | G51 | – | L | Box/lasso/click selection for supported traces, original point IDs and selected styling; depends on G47 modes and G50 identity/state; local use needs no kernel |

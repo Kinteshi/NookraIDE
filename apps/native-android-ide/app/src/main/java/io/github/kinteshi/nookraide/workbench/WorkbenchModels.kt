@@ -13,6 +13,7 @@ import io.github.kinteshi.nookraide.document.DocumentSession
 import io.github.kinteshi.nookraide.document.isGuestPath
 import io.github.kinteshi.nookraide.document.isTreePath
 import org.connectbot.terminal.TerminalEmulator
+import java.util.LinkedHashMap
 import java.util.UUID
 
 enum class SidebarView(val title: String) {
@@ -315,6 +316,13 @@ class NotebookSession(
     val notebook: NotebookDocument,
     val kernel: KernelClient,
 ) {
+    private val plotlyStates = object : LinkedHashMap<Pair<String, Int>, PlotlyInteractionState>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, Int>, PlotlyInteractionState>?): Boolean = size > 64
+    }
+
+    internal fun plotlyInteractionState(cellId: String, outputIndex: Int): PlotlyInteractionState =
+        plotlyStates.getOrPut(cellId to outputIndex, ::PlotlyInteractionState)
+
     /** Display ids and pending clear_output(wait=True) of the running kernel's outputs. */
     val displays = io.github.kinteshi.nookraide.notebook.NotebookDisplays()
     /** The kernel's live ipywidgets, drawn where an output names them. */

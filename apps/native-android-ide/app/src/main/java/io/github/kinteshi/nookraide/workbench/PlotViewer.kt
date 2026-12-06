@@ -149,6 +149,9 @@ private fun PlotViewerContent(
     val figure = read?.getOrNull()
     val loading = renderFigure != null && read == null
     val canExport = !exporting && !loading && (figure != null || plot.mime != PLOTLY_MIME)
+    val interactionState = remember(state.session, plot.cellId, plot.outputIndex) {
+        state.session.plotlyInteractionState(plot.cellId, plot.outputIndex)
+    }
     fun export(action: (NotebookPlot) -> Unit) {
         if (!canExport) return
         exportError = null
@@ -207,6 +210,7 @@ private fun PlotViewerContent(
                     )
                     exportError?.let { Text(it, color = colors.error, style = MaterialTheme.typography.labelMedium) }
                 }
+                if (figure != null && figure.pie == null && renderFigure != null) PlotlyChartControls(interactionState, figure)
                 Tooltip("Save beside the notebook") { IconButton(enabled = canExport, onClick = { export { controller.savePlotToWorkspace(state.session, it) } }) { Icon(Icons.Outlined.SaveAlt, "Save beside the notebook") } }
                 Tooltip("Save to Pictures") { IconButton(enabled = canExport, onClick = { export(controller::savePlotToPictures) }) { Icon(Icons.Outlined.Image, "Save to Pictures") } }
                 Tooltip("Copy image") { IconButton(enabled = canExport, onClick = { export(controller::copyPlot) }) { Icon(Icons.Outlined.ContentCopy, "Copy image") } }
@@ -219,13 +223,17 @@ private fun PlotViewerContent(
                 CircularProgressIndicator(Modifier.align(Alignment.Center))
             } else if (figure != null) {
                 PlotlyChart(
-                    figure, null,
-                    Modifier.fillMaxSize().padding(horizontal = 48.dp)
+                    raw = renderFigure!!,
+                    figure = figure,
+                    height = null,
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 48.dp)
                         .drawWithContent {
                             layer.record { this@drawWithContent.drawContent() }
                             drawLayer(layer)
                         }
                         .background(colors.surfaceContainerLowest),
+                    state = interactionState,
+                    expandedViewer = true,
                 )
             } else {
                 val imageKey = "plot:${plot.cellId}:${plot.outputIndex}:${plot.data.hashCode()}"

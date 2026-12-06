@@ -33,6 +33,7 @@ class PlotAxis(
     val categories: List<String>,
     val range: ClosedFloatingPointRange<Double>?,
     val reversed: Boolean,
+    val fixedRange: Boolean = false,
 ) {
     fun label(value: Double, step: Double = 0.0): String = when (type) {
         PlotAxisType.Category -> categories.getOrNull(value.roundToLong().toInt()) ?: ""
@@ -143,6 +144,7 @@ class PlotFigure(
     val height: Int?,
     private val layout: JsonObject = JsonObject(),
     private val categoryX: Boolean = false,
+    val interaction: PlotInteractionConfig = PlotInteractionConfig(),
 ) {
     /**
      * Places bars and boxes among the traces not [hidden], as Plotly leaves legend-only traces out of stacks and
@@ -158,7 +160,10 @@ class PlotFigure(
     val heatmap: HeatmapTrace? get() = traces.firstOrNull { it is HeatmapTrace } as? HeatmapTrace
 
     /** What autorange shows with [hidden] traces switched off: x then y, padded as Plotly pads them. */
-    fun autoRange(hidden: Set<Int>): Pair<ClosedFloatingPointRange<Double>, ClosedFloatingPointRange<Double>> {
+    fun autoRange(
+        hidden: Set<Int>,
+        respectExplicitRange: Boolean = true,
+    ): Pair<ClosedFloatingPointRange<Double>, ClosedFloatingPointRange<Double>> {
         val xr = Extent()
         val yr = Extent()
         var padX = false
@@ -224,8 +229,8 @@ class PlotFigure(
             val high = if (zero && endInclusive == 0.0) 0.0 else endInclusive + margin
             return low..high
         }
-        val xRange = x.range ?: xr.range().padded(padX, zeroX, x.type)
-        val yRange = y.range ?: yr.range().padded(padY, zeroY, y.type)
+        val xRange = x.range.takeIf { respectExplicitRange } ?: xr.range().padded(padX, zeroX, x.type)
+        val yRange = y.range.takeIf { respectExplicitRange } ?: yr.range().padded(padY, zeroY, y.type)
         return xRange to yRange
     }
 
@@ -241,6 +246,14 @@ class PlotFigure(
     }
 }
 
+enum class PlotInteractionMode { Scroll, Pan, BoxZoom }
+
+data class PlotInteractionConfig(
+    val interactive: Boolean = true,
+    val initialMode: PlotInteractionMode = PlotInteractionMode.Scroll,
+    val scrollZoom: Boolean = false,
+)
+
 // Support ---------------------------------------------------------------------------------------------------------
 
 private val NATIVE_TYPES = setOf("scatter", "scattergl", "bar", "histogram", "box", "heatmap", "pie")
@@ -249,59 +262,79 @@ private val UNSUPPORTED_LAYOUT = listOf(
     "ternary", "smith", "grid",
 )
 
+private fun nonEmpty(element: JsonElement?): Boolean = element != null && !element.isJsonNull &&
+    !(element.isJsonArray && element.asJsonArray.isEmpty)
+
+/**
+ * Returns a user-readable reason when native rendering would ignore a meaningful layout/configuration feature.
+ * This is intentionally a targeted capability check, not a blanket rejection of unknown Plotly attributes.
+ */
+fun plotlyNativeSupportReason(figure: JsonObject): String? {
+    val data = figure.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
+        ?: return "The figure has no Plotly data array."
+    val layout = figure.obj("layout") ?: JsonObject()
+    if (figure.get("frames")?.let { it.isJsonArray && it.asJsonArray.size() > 0 } == true) return "Animation frames are not supported."
+    UNSUPPORTED_LAYOUT.firstOrNull { nonEmpty(layout.get(it)) }?.let { return "Layout '$it' is not supported." }
+    if (layout.keySet().any { Regex("""[xy]axis\d+""").matches(it) }) return "Multiple axes are not supported."
+    val dragmode = layout.str("dragmode")
+    if (layout.has("dragmode") && !layout.get("dragmode").isJsonNull &&
+        (dragmode == null || dragmode !in setOf("zoom", "pan"))
+    ) return "This drag mode is not supported."
+    for (axisName in listOf("xaxis", "yaxis")) {
+        val axis = layout.obj(axisName) ?: continue
+        if (nonEmpty(axis.get("matches")) || nonEmpty(axis.get("scaleanchor"))) return "Linked and fixed-aspect axes are not supported."
+        if (nonEmpty(axis.get("rangeselector")) || nonEmpty(axis.get("rangeslider"))) return "Axis range controls are not supported."
+        if (nonEmpty(axis.get("uirevision"))) return "Independent axis revisions are not supported."
+    }
+    if (nonEmpty(layout.obj("legend")?.get("uirevision"))) return "Independent legend state revisions are not supported."
+    val traces = data.mapNotNull { it.takeIf(JsonElement::isJsonObject)?.asJsonObject }
+    if (traces.size != data.size()) return "A trace is not a Plotly object."
+    if (traces.isEmpty()) return "The figure has no traces."
+    val types = traces.map { it.str("type") ?: "scatter" }
+    types.firstOrNull { it !in NATIVE_TYPES }?.let { return "Trace type '$it' is not supported." }
+    if ("pie" in types && traces.size != 1) return "Pie charts cannot be combined with other traces."
+    val barOrientations = mutableSetOf<String>()
+    for ((trace, type) in traces.zip(types)) {
+        if ((trace.str("xaxis") ?: "x") != "x" || (trace.str("yaxis") ?: "y") != "y") return "Additional trace axes are not supported."
+        if (listOf("error_x", "error_y").any { trace.obj(it)?.let { e -> e.get("visible")?.asBooleanOrNull() != false && (e.has("array") || e.has("value")) } == true }) return "Error bars are not supported."
+        if (trace.has("texttemplate") && trace.str("texttemplate").orEmpty().isNotEmpty()) return "Text labels are not supported yet."
+        when (type) {
+            "scatter", "scattergl" -> {
+                val mode = trace.str("mode") ?: "lines+markers"
+                if ("text" in mode) return "Scatter text labels are not supported yet."
+                if (trace.str("fill") !in setOf(null, "none", "tozeroy", "tonexty")) return "This scatter fill mode is not supported."
+                if (trace.has("stackgroup")) return "Stacked scatter traces are not supported."
+                if (trace.obj("line")?.str("shape") !in setOf(null, "linear")) return "This scatter line shape is not supported."
+                if (trace.obj("marker")?.get("size")?.let { !it.isJsonPrimitive } == true) return "Per-point marker sizes are not supported."
+            }
+            "bar" -> {
+                if (trace.has("text") && trace.str("textposition") != "none" && trace.get("text")?.isJsonNull == false) return "Bar text labels are not supported yet."
+                if (trace.has("base") || trace.has("width") || trace.has("offset")) return "Custom bar geometry is not supported."
+                barOrientations += trace.str("orientation") ?: "v"
+            }
+            "histogram" -> {
+                if (trace.has("x") == trace.has("y")) return "This histogram input is not supported."
+                if (listOf("histfunc", "histnorm").any { trace.str(it).orEmpty() !in setOf("", "count") }) return "This histogram aggregation is not supported."
+                if (trace.obj("cumulative")?.get("enabled")?.asBooleanOrNull() == true) return "Cumulative histograms are not supported."
+                barOrientations += if (trace.has("y")) "h" else "v"
+            }
+            "box" -> {
+                if ((trace.str("orientation") ?: "v") != "v" || !trace.has("y")) return "Only vertical box plots are supported."
+                if (trace.has("q1") || trace.get("notched")?.asBooleanOrNull() == true) return "Precomputed or notched box plots are not supported."
+                if (trace.str("boxpoints") in setOf("all", "suspectedoutliers")) return "Individual box-plot points are not supported."
+            }
+            "heatmap" -> if (!trace.has("z") || trace.has("text")) return "Heatmap text labels are not supported yet."
+            "pie" -> if (!trace.has("values")) return "Pie traces need values."
+        }
+    }
+    return if (barOrientations.size > 1) "Mixed horizontal and vertical bars are not supported." else null
+}
+
 /**
  * Whether [figure] is one the native chart draws faithfully; a structural check, cheap enough for every output.
  * When false, plotly.js draws it.
  */
-fun plotlyNativeSupported(figure: JsonObject): Boolean {
-    val data = figure.get("data")?.takeIf { it.isJsonArray }?.asJsonArray ?: return false
-    val layout = figure.obj("layout") ?: JsonObject()
-    if (figure.get("frames")?.let { it.isJsonArray && it.asJsonArray.size() > 0 } == true) return false
-    if (UNSUPPORTED_LAYOUT.any { key -> layout.get(key)?.let { !(it.isJsonArray && it.asJsonArray.isEmpty) && !it.isJsonNull } == true }) return false
-    if (layout.keySet().any { Regex("""[xy]axis\d+""").matches(it) }) return false
-    val traces = data.mapNotNull { it.takeIf(JsonElement::isJsonObject)?.asJsonObject }
-    if (traces.size != data.size()) return false
-    val types = traces.map { it.str("type") ?: "scatter" }
-    if (types.any { it !in NATIVE_TYPES }) return false
-    if ("pie" in types && (traces.size != 1)) return false
-    if (traces.isEmpty()) return false
-    val barOrientations = mutableSetOf<String>()
-    for ((trace, type) in traces.zip(types)) {
-        if ((trace.str("xaxis") ?: "x") != "x" || (trace.str("yaxis") ?: "y") != "y") return false
-        if (listOf("error_x", "error_y").any { trace.obj(it)?.let { e -> e.get("visible")?.asBooleanOrNull() != false && (e.has("array") || e.has("value")) } == true }) return false
-        if (trace.has("texttemplate") && trace.str("texttemplate").orEmpty().isNotEmpty()) return false
-        when (type) {
-            "scatter", "scattergl" -> {
-                val mode = trace.str("mode") ?: "lines+markers"
-                if ("text" in mode) return false
-                if (trace.str("fill") !in setOf(null, "none", "tozeroy", "tonexty")) return false
-                if (trace.has("stackgroup")) return false
-                if (trace.obj("line")?.str("shape") !in setOf(null, "linear")) return false
-                // Bubble sizes (an array of sizes) aren't drawn natively.
-                if (trace.obj("marker")?.get("size")?.let { !it.isJsonPrimitive } == true) return false
-            }
-            "bar" -> {
-                if (trace.has("text") && trace.str("textposition") != "none" && trace.get("text")?.isJsonNull == false) return false
-                if (trace.has("base") || trace.has("width") || trace.has("offset")) return false
-                barOrientations += trace.str("orientation") ?: "v"
-            }
-            "histogram" -> {
-                if (trace.has("x") == trace.has("y")) return false
-                if (listOf("histfunc", "histnorm").any { trace.str(it).orEmpty() !in setOf("", "count") }) return false
-                if (trace.get("cumulative")?.takeIf(JsonElement::isJsonObject)?.asJsonObject?.get("enabled")?.asBooleanOrNull() == true) return false
-                barOrientations += if (trace.has("y")) "h" else "v"
-            }
-            "box" -> {
-                if ((trace.str("orientation") ?: "v") != "v" || !trace.has("y")) return false
-                if (trace.has("q1") || trace.get("notched")?.asBooleanOrNull() == true) return false
-                if (trace.str("boxpoints") in setOf("all", "suspectedoutliers")) return false
-            }
-            "heatmap" -> if (!trace.has("z") || trace.has("text")) return false
-            "pie" -> if (!trace.has("values")) return false
-        }
-    }
-    return barOrientations.size <= 1
-}
+fun plotlyNativeSupported(figure: JsonObject): Boolean = plotlyNativeSupportReason(figure) == null
 
 // Reading ----------------------------------------------------------------------------------------------------------
 
@@ -471,7 +504,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 if (a.isNaN() || b.isNaN()) null else if (a <= b) a..b else b..a
             }
         val axisTitle = json.get("title")?.let { if (it.isJsonObject) it.asJsonObject.str("text") else it.asStringOrNull() }?.let(::plainPlotText)
-        return PlotAxis(type, axisTitle, categories, range, reversed)
+        return PlotAxis(type, axisTitle, categories, range, reversed, json.get("fixedrange")?.asBooleanOrNull() == true)
     }
     val legendTraces = read.count { it.showLegend && it !is HeatmapTrace }
     return PlotFigure(
@@ -483,6 +516,15 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         layout.get("height")?.asDoubleOrNull()?.toInt(),
         layout,
         xType == PlotAxisType.Category,
+        PlotInteractionConfig(
+            interactive = figure.obj("config")?.get("staticPlot")?.asBooleanOrNull() != true,
+            initialMode = when (layout.str("dragmode")) {
+                "pan" -> PlotInteractionMode.Pan
+                "zoom" -> PlotInteractionMode.BoxZoom
+                else -> PlotInteractionMode.Scroll
+            },
+            scrollZoom = figure.obj("config")?.get("scrollZoom")?.asBooleanOrNull() == true,
+        ),
     ).also { plot -> plot.arrange(plot.traces.indices.filter { plot.traces[it].hidden }.toSet()) }
 }
 

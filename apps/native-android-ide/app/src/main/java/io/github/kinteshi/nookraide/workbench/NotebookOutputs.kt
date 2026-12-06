@@ -387,8 +387,16 @@ internal fun CellOutput(
                 return
             }
             when (shownView(views, presentation, settings, scripted)) {
-                OutputView.Plotly -> NativePlotlyOutput(data.getAsJsonObject(PLOTLY_MIME), dark, modifier)
-                OutputView.PlotlyWeb -> PlotlyOutput(data.getAsJsonObject(PLOTLY_MIME), dark, modifier)
+                OutputView.Plotly -> NativePlotlyOutput(
+                    data.getAsJsonObject(PLOTLY_MIME),
+                    dark,
+                    modifier,
+                    session.plotlyInteractionState(cell.id, index),
+                )
+                OutputView.PlotlyWeb -> {
+                    val plotly = data.getAsJsonObject(PLOTLY_MIME)
+                    PlotlyOutput(plotly, dark, modifier, plotlyNativeSupportReason(plotly))
+                }
                 OutputView.Vega -> {
                     val page = remember(output, dark) { vegaSpec(data)?.let { (kind, version, spec) -> vegaPage(kind, version, spec, dark) } }
                     if (page != null) ScriptOutput(page, modifier, minHeightDp = 120) else OutputText(mime("text/plain"), colors.onSurface, modifier)

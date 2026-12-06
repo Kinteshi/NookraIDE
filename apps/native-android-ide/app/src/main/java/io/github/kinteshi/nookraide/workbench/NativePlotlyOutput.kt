@@ -22,10 +22,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -70,6 +75,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.MoreVert
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -81,7 +88,85 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** The part of the data the chart shows; null fields follow autorange. */
-private data class PlotView(val x: ClosedFloatingPointRange<Double>, val y: ClosedFloatingPointRange<Double>)
+internal data class PlotView(val x: ClosedFloatingPointRange<Double>, val y: ClosedFloatingPointRange<Double>)
+
+/** Shared by the inline chart and its expanded viewer for one notebook output. */
+internal class PlotlyInteractionState {
+    var view by mutableStateOf<PlotView?>(null)
+    var hidden by mutableStateOf<Set<Int>>(emptySet())
+    var mode by mutableStateOf(PlotInteractionMode.Scroll)
+    var interactive by mutableStateOf(true)
+        private set
+    private var revision: String? = null
+    private var previousFigure: JsonObject? = null
+    private var previousTraceKeys: List<String> = emptyList()
+
+    fun updateFigure(raw: JsonObject, figure: PlotFigure) {
+        if (previousFigure === raw) return
+        val nextRevision = raw.getAsJsonObject("layout")?.get("uirevision")
+            ?.takeIf { !it.isJsonNull }?.toString()
+        val keys = traceStateKeys(raw)
+        if (previousFigure == null || nextRevision == null || nextRevision != revision) {
+            view = null
+            hidden = figure.traces.indices.filter { figure.traces[it].hidden }.toSet()
+            mode = figure.interaction.initialMode
+        } else {
+            val hiddenKeys = previousTraceKeys.filterIndexed { index, _ -> index in hidden }.toSet()
+            hidden = figure.traces.indices.filter { index ->
+                keys.getOrNull(index) in hiddenKeys ||
+                    (keys.getOrNull(index) !in previousTraceKeys && figure.traces[index].hidden)
+            }.toSet()
+        }
+        interactive = figure.interaction.interactive
+        revision = nextRevision
+        previousFigure = raw
+        previousTraceKeys = keys
+    }
+
+    fun resetView() {
+        view = null
+    }
+
+    fun autoscale(figure: PlotFigure) {
+        val initial = figure.autoRange(hidden)
+        val data = figure.autoRange(hidden, respectExplicitRange = false)
+        view = PlotView(
+            if (figure.x.fixedRange) initial.first else data.first,
+            if (figure.y.fixedRange) initial.second else data.second,
+        )
+    }
+
+    fun zoomBy(factor: Double, figure: PlotFigure) {
+        val home = figure.autoRange(hidden)
+        val current = view ?: PlotView(home.first, home.second)
+        fun scale(range: ClosedFloatingPointRange<Double>, homeRange: ClosedFloatingPointRange<Double>): ClosedFloatingPointRange<Double> {
+            val span = ((range.endInclusive - range.start) / factor)
+                .coerceIn((homeRange.endInclusive - homeRange.start).coerceAtLeast(1e-300) * 1e-9, (homeRange.endInclusive - homeRange.start).coerceAtLeast(1e-300) * 1e3)
+            val middle = (range.start + range.endInclusive) / 2
+            return (middle - span / 2)..(middle + span / 2)
+        }
+        view = PlotView(
+            if (figure.x.fixedRange) current.x else scale(current.x, home.first),
+            if (figure.y.fixedRange) current.y else scale(current.y, home.second),
+        )
+    }
+
+    private fun traceStateKeys(raw: JsonObject): List<String> {
+        val occurrences = mutableMapOf<String, Int>()
+        return raw.getAsJsonArray("data").mapIndexed { index, trace ->
+            val item = trace.asJsonObject
+            item.get("uid")?.takeIf { it.isJsonPrimitive }?.asString
+                ?: buildString {
+                    append(item.get("type")?.asString ?: "scatter").append(':')
+                    append(item.get("name")?.asString.orEmpty())
+                    val base = toString()
+                    val occurrence = occurrences.getOrDefault(base, 0)
+                    occurrences[base] = occurrence + 1
+                    append(':').append(occurrence).append(':').append(index.takeIf { item.get("name") == null })
+                }
+        }
+    }
+}
 
 /** What a tap or the mouse points at, drawn as a tooltip. */
 private class PlotHover(val at: Offset, val color: Int, val lines: List<String>)
@@ -105,26 +190,48 @@ private class PlotGeometry {
  * main thread; the space it takes is held meanwhile so the list doesn't jump.
  */
 @Composable
-internal fun NativePlotlyOutput(figure: JsonObject, dark: Boolean, modifier: Modifier = Modifier) {
+internal fun NativePlotlyOutput(
+    figure: JsonObject,
+    dark: Boolean,
+    modifier: Modifier = Modifier,
+    state: PlotlyInteractionState,
+) {
     val height = figure.getAsJsonObject("layout")?.get("height")?.takeIf { it.isJsonPrimitive }?.asDouble?.toInt()?.coerceIn(200, 1200) ?: 450
     val read by produceState<Result<PlotFigure?>?>(null, figure) { value = withContext(Dispatchers.Default) { runCatching { plotlyFigure(figure) } } }
     when (val result = read) {
         null -> Box(modifier.fillMaxWidth().height(height.dp))
         else -> {
             val plot = result.getOrNull()
-            if (plot != null) PlotlyChart(plot, height, modifier) else PlotlyOutput(figure, dark, modifier)
+            if (plot != null) {
+                PlotlyChart(figure, plot, height, modifier, state)
+            } else {
+                PlotlyOutput(
+                    figure,
+                    dark,
+                    modifier,
+                    plotlyNativeSupportReason(figure) ?: "The figure could not be parsed by the native renderer.",
+                )
+            }
         }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
-internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
+internal fun PlotlyChart(
+    raw: JsonObject,
+    figure: PlotFigure,
+    height: Int?,
+    modifier: Modifier,
+    state: PlotlyInteractionState,
+    expandedViewer: Boolean = false,
+) {
     val colors = MaterialTheme.colorScheme
     val measurer = rememberTextMeasurer()
     // Kept across in-place updates of the same output (display_id), as plotly.js keeps a user's zoom with uirevision.
-    var hidden by remember { mutableStateOf(figure.traces.indices.filter { figure.traces[it].hidden }.toSet()) }
-    var view by remember { mutableStateOf<PlotView?>(null) }
+    val hidden = state.hidden
+    val view = state.view
+    SideEffect { state.updateFigure(raw, figure) }
     var hover by remember { mutableStateOf<PlotHover?>(null) }
     val geometry = remember { PlotGeometry() }
     val pie = figure.pie
@@ -147,7 +254,7 @@ internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
     }
 
     fun zoomAround(factorX: Double, factorY: Double, centre: Offset) {
-        val current = view ?: PlotView(auto.first, auto.second)
+        val current = state.view ?: PlotView(auto.first, auto.second)
         val cx = geometry.dataX(centre.x)
         val cy = geometry.dataY(centre.y)
         // Held between a billionth and a thousand times the autorange span, so the axes stay finite and drawable.
@@ -158,13 +265,19 @@ internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
             val start = c - span * ratio
             return start..(start + span)
         }
-        view = PlotView(scale(current.x, auto.first, cx, factorX), scale(current.y, auto.second, cy, factorY))
+        state.view = PlotView(
+            if (figure.x.fixedRange) current.x else scale(current.x, auto.first, cx, factorX),
+            if (figure.y.fixedRange) current.y else scale(current.y, auto.second, cy, factorY),
+        )
     }
     fun panBy(dx: Float, dy: Float) {
-        val current = view ?: return
+        val current = state.view ?: return
         val sx = (current.x.endInclusive - current.x.start) / geometry.area.width * (if (geometry.xReversed) -1 else 1)
         val sy = (current.y.endInclusive - current.y.start) / geometry.area.height * (if (geometry.yReversed) -1 else 1)
-        view = PlotView((current.x.start - dx * sx)..(current.x.endInclusive - dx * sx), (current.y.start + dy * sy)..(current.y.endInclusive + dy * sy))
+        state.view = PlotView(
+            if (figure.x.fixedRange) current.x else (current.x.start - dx * sx)..(current.x.endInclusive - dx * sx),
+            if (figure.y.fixedRange) current.y else (current.y.start + dy * sy)..(current.y.endInclusive + dy * sy),
+        )
     }
 
     val zoomArea = remember { Any() }
@@ -175,24 +288,28 @@ internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
             Modifier.fillMaxWidth().then(if (height == null) Modifier.weight(1f) else Modifier.height((height - 60).coerceAtLeast(160).dp))
                 .onGloballyPositioned { if (pie == null) OwnZoomAreas.areas[zoomArea] = it.boundsInWindow() },
         ) {
+            var selection by remember { mutableStateOf<Pair<Offset, Offset>?>(null) }
             Canvas(
                 Modifier.fillMaxSize()
-                    .pointerInput(figure, hidden) {
+                    .pointerInput(figure, hidden, state.interactive) {
                         val reach = 24.dp.toPx()
                         detectTapGestures(
-                            onTap = { at -> hover = hitTest(figure, hidden, geometry, at, reach) },
-                            onDoubleTap = { view = null; hover = null },
+                            onTap = { at -> if (state.interactive) hover = hitTest(figure, hidden, geometry, at, reach) },
+                            onDoubleTap = { if (state.interactive) { state.resetView(); hover = null } },
                         )
                     }
-                    .pointerInput(figure, hidden, auto) {
+                    .pointerInput(figure, hidden, auto, state.interactive) {
                         val reach = 24.dp.toPx()
-                        // The mouse: hover shows the nearest point, Ctrl with the wheel zooms.
+                        // The mouse and hovering pen inspect points; Ctrl-wheel zoom remains optional.
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
                                 val change = event.changes.firstOrNull() ?: continue
                                 when (event.type) {
-                                    PointerEventType.Scroll -> if (pie == null && event.keyboardModifiers.isCtrlPressed) {
+                                    PointerEventType.Scroll -> if (
+                                        state.interactive && pie == null &&
+                                        (event.keyboardModifiers.isCtrlPressed || figure.interaction.scrollZoom)
+                                    ) {
                                         val delta = event.changes.sumOf { it.scrollDelta.y.toDouble() }
                                         if (delta != 0.0) {
                                             val f = if (delta < 0) 1.25 else 0.8
@@ -200,35 +317,68 @@ internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
                                         }
                                         event.changes.forEach { it.consume() }
                                     }
-                                    PointerEventType.Move -> if (change.type == PointerType.Mouse && !change.pressed) hover = hitTest(figure, hidden, geometry, change.position, reach)
-                                    PointerEventType.Exit -> if (change.type == PointerType.Mouse) hover = null
+                                    PointerEventType.Move -> if (state.interactive && (change.type == PointerType.Mouse || change.type == PointerType.Stylus)) {
+                                        if (!change.pressed) hover = hitTest(figure, hidden, geometry, change.position, reach)
+                                    }
+                                    PointerEventType.Exit -> if (change.type == PointerType.Mouse || change.type == PointerType.Stylus) hover = null
                                     else -> Unit
                                 }
                             }
                         }
                     }
-                    .pointerInput(figure, auto) {
-                        if (pie != null) return@pointerInput
-                        // Two fingers zoom; one finger pans only once zoomed, so a chart doesn't trap the notebook's scrolling.
+                    .pointerInput(figure, auto, state.interactive, state.mode, expandedViewer) {
+                        if (pie != null || !state.interactive) return@pointerInput
+                        val mode = if (expandedViewer) state.mode else PlotInteractionMode.Scroll
                         awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            do {
-                                val event = awaitPointerEvent()
-                                val fingers = event.changes.count { it.pressed }
-                                if (fingers >= 2) {
-                                    val zoom = event.calculateZoom()
-                                    val pan = event.calculatePan()
-                                    if (zoom != 1f) zoomAround(zoom.toDouble(), zoom.toDouble(), event.calculateCentroid())
-                                    if (pan != Offset.Zero && view != null) panBy(pan.x, pan.y)
-                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                } else if (fingers == 1 && view != null) {
-                                    val pan = event.calculatePan()
-                                    if (pan != Offset.Zero) {
-                                        panBy(pan.x, pan.y)
-                                        event.changes.forEach { it.consume() }
-                                    }
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (mode == PlotInteractionMode.BoxZoom) {
+                                var end = down.position
+                                selection = down.position to end
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull() ?: continue
+                                    end = change.position
+                                    selection = down.position to end
+                                    change.consume()
+                                } while (event.changes.any { it.pressed })
+                                val rect = Rect(
+                                    min(down.position.x, end.x),
+                                    min(down.position.y, end.y),
+                                    max(down.position.x, end.x),
+                                    max(down.position.y, end.y),
+                                )
+                                if (rect.width >= 8f && rect.height >= 8f && geometry.area.contains(rect.center)) {
+                                    val x1 = geometry.dataX(rect.left.coerceIn(geometry.area.left, geometry.area.right))
+                                    val x2 = geometry.dataX(rect.right.coerceIn(geometry.area.left, geometry.area.right))
+                                    val y1 = geometry.dataY(rect.bottom.coerceIn(geometry.area.top, geometry.area.bottom))
+                                    val y2 = geometry.dataY(rect.top.coerceIn(geometry.area.top, geometry.area.bottom))
+                                    val current = view ?: PlotView(auto.first, auto.second)
+                                    state.view = PlotView(
+                                        if (figure.x.fixedRange) current.x else min(x1, x2)..max(x1, x2),
+                                        if (figure.y.fixedRange) current.y else min(y1, y2)..max(y1, y2),
+                                    )
                                 }
-                            } while (event.changes.any { it.pressed })
+                                selection = null
+                            } else {
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val fingers = event.changes.count { it.pressed }
+                                    if (fingers >= 2) {
+                                        val zoom = event.calculateZoom()
+                                        val pan = event.calculatePan()
+                                        if (zoom != 1f) zoomAround(zoom.toDouble(), zoom.toDouble(), event.calculateCentroid())
+                                        if (pan != Offset.Zero && state.view != null) panBy(pan.x, pan.y)
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    } else if (fingers == 1 && (state.view != null || mode == PlotInteractionMode.Pan)) {
+                                        val pan = event.calculatePan()
+                                        if (pan != Offset.Zero) {
+                                            if (state.view == null) state.view = PlotView(auto.first, auto.second)
+                                            panBy(pan.x, pan.y)
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
                         }
                     },
             ) {
@@ -240,8 +390,15 @@ internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
                 }
                 hover?.let { drawTooltip(it, measurer, tooltipStyle, colors.surfaceContainerHigh, colors.outline) }
             }
+            selection?.let { (start, end) ->
+                val rectangle = Rect(min(start.x, end.x), min(start.y, end.y), max(start.x, end.x), max(start.y, end.y))
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    drawRect(Color(0x334285F4), Offset(rectangle.left, rectangle.top), Size(rectangle.width, rectangle.height))
+                    drawRect(Color(0xFF4285F4), Offset(rectangle.left, rectangle.top), Size(rectangle.width, rectangle.height), style = Stroke(width = 1.dp.toPx()))
+                }
+            }
             if (view != null) {
-                TextButton(onClick = { view = null; hover = null }, modifier = Modifier.align(Alignment.TopEnd)) { Text("Reset") }
+                TextButton(onClick = { state.resetView(); hover = null }, modifier = Modifier.align(Alignment.TopEnd)) { Text("Reset") }
             }
         }
         if (figure.showLegend) {
@@ -254,11 +411,13 @@ internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
                     val off = index in hidden
                     Row(
                         Modifier
-                            .combinedClickable(
-                                onClickLabel = if (off) "Show $name" else "Hide $name",
-                                onLongClickLabel = "Show only $name",
-                                onLongClick = { hidden = (indexes.toSet() - index) },
-                                onClick = { hidden = if (off) hidden - index else hidden + index },
+                            .then(
+                                if (state.interactive) Modifier.combinedClickable(
+                                    onClickLabel = if (off) "Show $name" else "Hide $name",
+                                    onLongClickLabel = "Show only $name",
+                                    onLongClick = { state.hidden = (indexes.toSet() - index) },
+                                    onClick = { state.hidden = if (off) hidden - index else hidden + index },
+                                ) else Modifier,
                             )
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -268,6 +427,40 @@ internal fun PlotlyChart(figure: PlotFigure, height: Int?, modifier: Modifier) {
                         Text(name.ifEmpty { "trace ${index + 1}" }, style = MaterialTheme.typography.labelMedium, color = if (off) colors.onSurfaceVariant.copy(alpha = 0.5f) else colors.onSurface)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlotlyChartControls(state: PlotlyInteractionState, figure: PlotFigure, modifier: Modifier = Modifier) {
+    if (!figure.interaction.interactive || figure.pie != null) return
+    var expanded by remember { mutableStateOf(false) }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        when (state.mode) {
+            PlotInteractionMode.Pan -> Text("Pan mode", style = MaterialTheme.typography.labelSmall)
+            PlotInteractionMode.BoxZoom -> Text("Box zoom mode", style = MaterialTheme.typography.labelSmall)
+            PlotInteractionMode.Scroll -> Unit
+        }
+        Box {
+            Tooltip("Chart controls") {
+                IconButton(onClick = { expanded = true }) {
+                    Icon(Icons.Outlined.MoreVert, contentDescription = "Chart controls")
+                }
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                DropdownMenuItem(text = { Text("Zoom in") }, onClick = { expanded = false; state.zoomBy(1.25, figure) })
+                DropdownMenuItem(text = { Text("Zoom out") }, onClick = { expanded = false; state.zoomBy(0.8, figure) })
+                DropdownMenuItem(
+                    text = { Text(if (state.mode == PlotInteractionMode.Pan) "Pan mode (selected)" else "Pan mode") },
+                    onClick = { expanded = false; state.mode = PlotInteractionMode.Pan },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (state.mode == PlotInteractionMode.BoxZoom) "Box zoom (selected)" else "Box zoom") },
+                    onClick = { expanded = false; state.mode = PlotInteractionMode.BoxZoom },
+                )
+                DropdownMenuItem(text = { Text("Autoscale") }, onClick = { expanded = false; state.autoscale(figure) })
+                DropdownMenuItem(text = { Text("Reset view") }, onClick = { expanded = false; state.resetView() })
             }
         }
     }

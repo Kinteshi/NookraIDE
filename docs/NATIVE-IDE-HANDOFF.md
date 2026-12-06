@@ -1,10 +1,10 @@
 # Native IDE (Track B) — handoff
 
-Last updated: 2026-12-05 (UTC). Read this first when resuming. The batch plan and its status are in [NATIVE-IDE-BATCHES.md](NATIVE-IDE-BATCHES.md). Scope decisions are in
+Last updated: 2026-12-06 (UTC). Read this first when resuming. The batch plan and its status are in [NATIVE-IDE-BATCHES.md](NATIVE-IDE-BATCHES.md). Scope decisions are in
 [NATIVE-ANDROID-IDE-SPEC.md](NATIVE-ANDROID-IDE-SPEC.md) under "Scope reset (2026-10-23)". How work is done here (Material You,
 the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONTRIBUTING.md). For agents: how to work with the maintainer, the device's hard rules and the lessons so far are in [AGENT-GUIDE.md](AGENT-GUIDE.md).
 
-## Current state (2026-12-05)
+## Current state (2026-12-06)
 
 * **Rebrand and publication:** Nookra IDE replaces QuireCode, with the Collected fragments icon. Batch 87 changed the
   app ID, daemon command and configuration path. The sanitized `Kinteshi/NookraIDE` repository is public; the
@@ -19,10 +19,12 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   and A19 hover checks using a disposable host daemon. **Batch 97** added a saved-output Plotly sample and completed
   A22's paired renderer comparison under one verified guest load: p95 was 12 ms native and 13 ms plotly.js, while
   PSS was 290,015 KB and 314,733 KB respectively. This short single-device run is indicative, not a general
-  performance claim. **Batch 98** researched native Plotly follow-ups and registered G47-G55, without app changes.
-  Recommended first: G50's honest capability/revision handling with G47's minimal inline controls and on-demand
-  expanded toolbar; hover/labels and scientific fidelity follow. Selection, native widget callbacks and eventual
-  library extraction are distinct scopes. The maintainer has not selected an implementation batch.
+  performance claim. **Batch 98** researched native Plotly follow-ups and registered G47-G55. **Batch 99** implements
+  G50/G47: native compatibility reasons are surfaced beside the plotly.js fallback, supported static/scroll/drag
+  configuration and fixed axes are respected, and chart state is shared between inline and expanded views using output
+  identity, `uirevision` and trace `uid`. The expanded viewer has an on-demand zoom/pan/box-zoom/autoscale/reset menu;
+  ordinary inline dragging remains notebook scrolling. G48 hover semantics and formatting are selected for Batch 100.
+  Scientific fidelity, selection, native widget callbacks and eventual library extraction remain separate scopes.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was
@@ -55,11 +57,11 @@ cargo test -p avf-daemon -p avf-protocol
 PATH=$HOME/.cargo/bin:$PATH cargo zigbuild --release -p avf-daemon --target aarch64-unknown-linux-gnu.2.28
 ```
 
-At last code run (batch 96): 477 app unit tests (475 passed and 2 opt-in live-host/device tests skipped when unset),
+At last code run (batch 99): 482 app unit tests (480 passed and 2 opt-in live-host/device tests skipped when unset),
 156 daemon/protocol tests, `assembleDebug`, and Clippy (four pre-existing warnings). Release assemble and ARM64
 `zigbuild` last ran in batch 88. Batch 93 passed all five accessibility/golden scenarios on `SM-X930` with zero unlabeled
 clickables; the largest mean delta was `0.08` and the largest max delta was `11`. CI passed on `958917b` (run
-45087494277); the later local commits have no matching GitHub Actions run. Both the signed release dry run (45085352367)
+45087494277); later local batches have no matching GitHub Actions run. Both the signed release dry run (45085352367)
 and tag-triggered release workflow (45086131354) passed on `96c7950`.
 
 ## Reference tablet (Galaxy Tab S11 Ultra, SM-X930)

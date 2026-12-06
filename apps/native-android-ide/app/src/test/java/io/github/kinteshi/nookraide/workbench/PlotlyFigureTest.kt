@@ -18,13 +18,101 @@ class PlotlyFigureTest {
     private fun figure(name: String): PlotFigure = plotlyFigure(json(name)).also { assertNotNull(name, it) }!!
 
     @Test
+    fun nativeSupportReportsUnsupportedInteractionFeaturesPrecisely() {
+        val fixedAxes = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1,2],"y":[3,4]}],"layout":{"xaxis":{"fixedrange":true},"yaxis":{"fixedrange":true},"dragmode":"zoom","uirevision":"run-1"}}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(fixedAxes))
+        val parsed = plotlyFigure(fixedAxes)!!
+        assertTrue(parsed.x.fixedRange && parsed.y.fixedRange)
+        assertEquals(PlotInteractionMode.BoxZoom, parsed.interaction.initialMode)
+
+        val scrollZoom = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1,2],"y":[3,4]}],"config":{"scrollZoom":true}}""",
+        ).asJsonObject
+        assertTrue(plotlyFigure(scrollZoom)!!.interaction.scrollZoom)
+        val staticPlot = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1,2],"y":[3,4]}],"config":{"staticPlot":true}}""",
+        ).asJsonObject
+        assertFalse(plotlyFigure(staticPlot)!!.interaction.interactive)
+
+        val rangeSlider = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1],"y":[2]}],"layout":{"xaxis":{"rangeslider":{"visible":true}}}}""",
+        ).asJsonObject
+        assertEquals("Axis range controls are not supported.", plotlyNativeSupportReason(rangeSlider))
+        val selection = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1],"y":[2]}],"layout":{"dragmode":"select"}}""",
+        ).asJsonObject
+        assertEquals("This drag mode is not supported.", plotlyNativeSupportReason(selection))
+        val staticUnsupported = JsonParser.parseString(
+            """{"data":[{"type":"scatter3d","x":[1],"y":[2]}],"config":{"staticPlot":true}}""",
+        ).asJsonObject
+        assertNotNull(plotlyNativeSupportReason(staticUnsupported))
+        assertEquals("Linked and fixed-aspect axes are not supported.", plotlyNativeSupportReason(json("heatmap")))
+    }
+
+    @Test
+    fun chartStatePersistsOnlyWhenUirevisionMatchesAndTracksTraceUids() {
+        val first = JsonParser.parseString(
+            """{"data":[{"uid":"a","type":"scatter","name":"a","visible":"legendonly","x":[1],"y":[2]},{"uid":"b","type":"scatter","name":"b","x":[2],"y":[3]}],"layout":{"uirevision":"run-1"}}""",
+        ).asJsonObject
+        val firstFigure = plotlyFigure(first)!!
+        val state = PlotlyInteractionState()
+        state.updateFigure(first, firstFigure)
+        state.hidden = setOf(1)
+        state.view = PlotView(1.0..2.0, 3.0..4.0)
+
+        val reordered = JsonParser.parseString(
+            """{"data":[{"uid":"b","type":"scatter","name":"b","x":[3],"y":[4]},{"uid":"a","type":"scatter","name":"a","visible":"legendonly","x":[1],"y":[2]}],"layout":{"uirevision":"run-1"}}""",
+        ).asJsonObject
+        state.updateFigure(reordered, plotlyFigure(reordered)!!)
+        assertEquals(setOf(0), state.hidden)
+        assertEquals(PlotView(1.0..2.0, 3.0..4.0), state.view)
+
+        val newRevision = reordered.deepCopy().also { it.getAsJsonObject("layout").addProperty("uirevision", "run-2") }
+        state.updateFigure(newRevision, plotlyFigure(newRevision)!!)
+        assertEquals(setOf(1), state.hidden)
+        assertNull(state.view)
+    }
+
+    @Test
+    fun autoscaleCanIgnoreExplicitAxisRanges() {
+        val json = JsonParser.parseString(
+            """{"data":[{"type":"scatter","mode":"markers","x":[1,2],"y":[3,4]}],"layout":{"xaxis":{"range":[0,10]}}}""",
+        ).asJsonObject
+        val figure = plotlyFigure(json)!!
+        assertEquals(0.0, figure.autoRange(emptySet()).first.start, 0.0)
+        assertTrue(figure.autoRange(emptySet(), respectExplicitRange = false).first.endInclusive < 3.0)
+    }
+
+    @Test
+    fun zoomLeavesFixedAxesUnchanged() {
+        val json = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1,2],"y":[3,4]}],"layout":{"xaxis":{"range":[0,10],"fixedrange":true},"yaxis":{"range":[0,10]}}}""",
+        ).asJsonObject
+        val figure = plotlyFigure(json)!!
+        val state = PlotlyInteractionState()
+        state.updateFigure(json, figure)
+        state.zoomBy(1.25, figure)
+        assertEquals(0.0..10.0, state.view!!.x)
+        assertTrue(state.view!!.y.endInclusive - state.view!!.y.start < 10.0)
+        state.hidden = setOf(0)
+        state.autoscale(figure)
+        assertEquals(0.0..10.0, state.view!!.x)
+        assertEquals(setOf(0), state.hidden)
+        state.resetView()
+        assertNull(state.view)
+        assertEquals(setOf(0), state.hidden)
+    }
+
+    @Test
     fun leavesWhatItCannotDrawToPlotlyJs() {
-        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "bar_text", "error_bars", "violin", "bubble")) {
+        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "bar_text", "error_bars", "violin", "bubble", "heatmap")) {
             assertFalse(name, plotlyNativeSupported(json(name)))
             assertNull(name, plotlyFigure(json(name)))
         }
-        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "histogram", "histogram_cat", "dates", "heatmap", "box", "pie", "log", "float_f4")) {
-            assertTrue(name, plotlyNativeSupported(json(name)))
+        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4")) {
+            assertTrue("$name: ${plotlyNativeSupportReason(json(name))}", plotlyNativeSupported(json(name)))
         }
     }
 
@@ -112,7 +200,10 @@ class PlotlyFigureTest {
 
     @Test
     fun readsHeatmapsAndPies() {
-        val heat = figure("heatmap")
+        val heatJson = json("heatmap").deepCopy().also {
+            it.getAsJsonObject("layout").getAsJsonObject("xaxis").remove("scaleanchor")
+        }
+        val heat = plotlyFigure(heatJson)!!
         val trace = heat.traces.single() as HeatmapTrace
         assertEquals(2, trace.z.size)
         assertArrayEquals(doubleArrayOf(3.0, 4.0, 5.0), trace.z[1], 0.0)
