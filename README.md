@@ -74,7 +74,9 @@ Use the output's **Open in plot viewer** action for a full-screen chart, then **
 Native hover honors closest, x/y and unified modes, off, and supported hover-info/templates with custom data and
 numeric/date formatting. Native bar, heatmap, scatter and pie labels support common Plotly text templates, placement,
 and readable mark contrast; dense labels are bounded and fitted to the chart. Figures needing unsupported chart,
-hover or label behavior are still shown with plotly.js in the notebook, with the reason shown beside the fallback.
+hover, label or scientific semantics are still shown with plotly.js in the notebook, with the reason shown beside the
+fallback. Native charts also honor explicit axis ticks and units, linear equal-aspect plots, shared colour ranges,
+scatter marker sizes/symbols/opacity and data-unit error bars when those settings are supported.
 
 ## Updating
 

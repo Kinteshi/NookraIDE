@@ -83,6 +83,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -194,6 +195,25 @@ private class PlotGeometry {
     fun py(v: Double): Float = (area.bottom - (if (yReversed) y.endInclusive - v else v - y.start) / (y.endInclusive - y.start) * area.height).toFloat()
     fun dataX(p: Float): Double = (p - area.left) / area.width.toDouble() * (x.endInclusive - x.start).let { if (xReversed) -it else it } + (if (xReversed) x.endInclusive else x.start)
     fun dataY(p: Float): Double = (area.bottom - p) / area.height.toDouble() * (y.endInclusive - y.start).let { if (yReversed) -it else it } + (if (yReversed) y.endInclusive else y.start)
+}
+
+internal fun equalAspectArea(
+    area: Rect,
+    x: ClosedFloatingPointRange<Double>,
+    y: ClosedFloatingPointRange<Double>,
+): Rect {
+    val xSpan = x.endInclusive - x.start
+    val ySpan = y.endInclusive - y.start
+    if (!xSpan.isFinite() || !ySpan.isFinite() || xSpan <= 0.0 || ySpan <= 0.0) return area
+    val dataRatio = xSpan / ySpan
+    val areaRatio = area.width / area.height
+    return if (areaRatio > dataRatio) {
+        val width = (area.height * dataRatio).toFloat()
+        Rect(area.center.x - width / 2f, area.top, area.center.x + width / 2f, area.bottom)
+    } else {
+        val height = (area.width / dataRatio).toFloat()
+        Rect(area.left, area.center.y - height / 2f, area.right, area.center.y + height / 2f)
+    }
 }
 
 /**
@@ -491,13 +511,16 @@ private fun DrawScope.drawCartesian(
     labelText: Color,
     heatBitmaps: HashMap<Pair<Boolean, Boolean>, ImageBitmap>,
 ) {
-    val heatmap = figure.heatmap
+    val colorbar = figure.traces.filterIndexed { index, trace ->
+        index !in hidden && trace is HeatmapTrace && trace.showScale
+    }.firstOrNull() as? HeatmapTrace
     val two = figure.x.type == PlotAxisType.Date
     val left = 56.dp.toPx() + (if (figure.y.title != null) 16.dp.toPx() else 0f)
     val bottom = (if (two) 40.dp else 26.dp).toPx() + (if (figure.x.title != null) 16.dp.toPx() else 0f)
-    val right = if (heatmap != null) 64.dp.toPx() else 12.dp.toPx()
-    val area = Rect(left, 8.dp.toPx(), size.width - right, size.height - bottom)
-    if (area.width <= 10 || area.height <= 10) return
+    val right = if (colorbar != null) 64.dp.toPx() else 12.dp.toPx()
+    val fullArea = Rect(left, 8.dp.toPx(), size.width - right, size.height - bottom)
+    if (fullArea.width <= 10 || fullArea.height <= 10) return
+    val area = if (figure.equalAspect) equalAspectArea(fullArea, view.x, view.y) else fullArea
     geometry.area = area
     geometry.x = view.x
     geometry.y = view.y
@@ -570,7 +593,7 @@ private fun DrawScope.drawCartesian(
             }
         }
     }
-    heatmap?.let { drawColorBar(it, area, measurer, style) }
+    colorbar?.let { drawColorBar(it, area, measurer, style) }
 }
 
 private fun textStyle(config: PlotTextConfig, policy: PlotTextPolicy, base: TextStyle, color: Color): TextStyle =
@@ -788,11 +811,15 @@ private fun DrawScope.drawLineTrace(
         val effect = if (trace.dashed) PathEffect.dashPathEffect(floatArrayOf(8.dp.toPx(), 5.dp.toPx())) else null
         drawPath(path, color, style = Stroke(width = trace.lineWidth.dp.toPx() * 0.75f, pathEffect = effect, cap = StrokeCap.Round))
     }
+    if (trace.errorX != null || trace.errorY != null) drawErrorBars(trace, g, xAxis, yAxis)
     if (trace.markers) {
-        val diameter = trace.markerSize.dp.toPx() * 0.75f
-        val radius = diameter / 2
         val colors = trace.pointColors
-        if (colors == null) {
+        val symbols = trace.markerSymbols
+        val simpleMarkers = colors == null && symbols?.any { it != PlotMarkerSymbol.Circle } != true &&
+            trace.markerOpacities == null && trace.markerSizes == null
+        if (simpleMarkers) {
+            val diameter = trace.markerSize.dp.toPx() * 0.75f
+            val radius = diameter / 2
             val points = ArrayList<Offset>(min(n, 20_000))
             for (i in 0 until n) {
                 if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
@@ -804,7 +831,13 @@ private fun DrawScope.drawLineTrace(
             for (i in 0 until n) {
                 if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
                 val p = Offset(g.px(trace.xs[i]), g.py(trace.ys[i]))
-                if (p.x in g.area.left - radius..g.area.right + radius && p.y in g.area.top - radius..g.area.bottom + radius) drawCircle(Color(colors[i]), radius, p)
+                val diameter = (trace.markerSizes?.getOrNull(i) ?: trace.markerSize).dp.toPx() * 0.75f
+                val radius = diameter / 2f
+                if (p.x !in g.area.left - radius..g.area.right + radius || p.y !in g.area.top - radius..g.area.bottom + radius) continue
+                val pointColor = Color(colors?.getOrNull(i) ?: trace.color).let { markerColor ->
+                    markerColor.copy(alpha = markerColor.alpha * (trace.markerOpacities?.getOrNull(i) ?: 1f))
+                }
+                drawMarker(symbols?.getOrNull(i) ?: symbols?.firstOrNull() ?: PlotMarkerSymbol.Circle, p, radius, pointColor)
             }
         }
     }
@@ -847,6 +880,102 @@ private fun DrawScope.drawLineTrace(
         if (inside(g.area, layout.size, labelCentre) || policy.mode == "show") {
             drawLabel(layout, labelCentre, g.area.width, g.area.height, policy)
         }
+    }
+}
+
+private fun DrawScope.drawMarker(symbol: PlotMarkerSymbol, centre: Offset, radius: Float, color: Color) {
+    when (symbol) {
+        PlotMarkerSymbol.Circle -> drawCircle(color, radius, centre)
+        PlotMarkerSymbol.Square -> drawRect(color, Offset(centre.x - radius, centre.y - radius), Size(radius * 2, radius * 2))
+        PlotMarkerSymbol.Diamond,
+        PlotMarkerSymbol.TriangleUp,
+        PlotMarkerSymbol.TriangleDown,
+        -> {
+            val path = Path()
+            val points = when (symbol) {
+                PlotMarkerSymbol.Diamond -> listOf(
+                    Offset(centre.x, centre.y - radius), Offset(centre.x + radius, centre.y),
+                    Offset(centre.x, centre.y + radius), Offset(centre.x - radius, centre.y),
+                )
+                PlotMarkerSymbol.TriangleUp -> listOf(
+                    Offset(centre.x, centre.y - radius), Offset(centre.x + radius, centre.y + radius),
+                    Offset(centre.x - radius, centre.y + radius),
+                )
+                else -> listOf(
+                    Offset(centre.x, centre.y + radius), Offset(centre.x + radius, centre.y - radius),
+                    Offset(centre.x - radius, centre.y - radius),
+                )
+            }
+            path.moveTo(points.first().x, points.first().y)
+            points.drop(1).forEach { path.lineTo(it.x, it.y) }
+            path.close()
+            drawPath(path, color)
+        }
+        PlotMarkerSymbol.Cross -> {
+            val width = max(1.5f, radius * 0.45f)
+            drawLine(color, Offset(centre.x - radius, centre.y), Offset(centre.x + radius, centre.y), width, cap = StrokeCap.Round)
+            drawLine(color, Offset(centre.x, centre.y - radius), Offset(centre.x, centre.y + radius), width, cap = StrokeCap.Round)
+        }
+        PlotMarkerSymbol.X -> {
+            val extent = radius * 0.75f
+            val width = max(1.5f, radius * 0.45f)
+            drawLine(color, Offset(centre.x - extent, centre.y - extent), Offset(centre.x + extent, centre.y + extent), width, cap = StrokeCap.Round)
+            drawLine(color, Offset(centre.x - extent, centre.y + extent), Offset(centre.x + extent, centre.y - extent), width, cap = StrokeCap.Round)
+        }
+    }
+}
+
+private fun errorEndpoint(centre: Double, error: Double, axis: PlotAxis, positive: Boolean): Double {
+    val sign = if (positive) 1 else -1
+    return if (axis.type == PlotAxisType.Log) {
+        val raw = 10.0.pow(centre) + sign * error
+        if (raw > 0) log10(raw) else Double.NaN
+    } else centre + sign * error
+}
+
+private fun DrawScope.drawErrorBars(trace: LineTrace, g: PlotGeometry, xAxis: PlotAxis, yAxis: PlotAxis) {
+    fun barColor(index: Int, config: PlotErrorBars): Color =
+        Color(config.color ?: trace.pointColors?.getOrNull(index) ?: trace.color)
+
+    fun drawX(index: Int, config: PlotErrorBars) {
+        val x = trace.xs[index]
+        val y = trace.ys[index]
+        if (!x.isFinite() || !y.isFinite()) return
+        val left = errorEndpoint(x, config.negative[index], xAxis, positive = false)
+        val right = errorEndpoint(x, config.positive[index], xAxis, positive = true)
+        if (!left.isFinite() || !right.isFinite()) return
+        val centreY = g.py(y)
+        val x1 = g.px(left)
+        val x2 = g.px(right)
+        val colour = barColor(index, config)
+        val stroke = config.thickness.dp.toPx()
+        val cap = config.capWidth.dp.toPx() / 2f
+        drawLine(colour, Offset(x1, centreY), Offset(x2, centreY), stroke)
+        drawLine(colour, Offset(x1, centreY - cap), Offset(x1, centreY + cap), stroke)
+        drawLine(colour, Offset(x2, centreY - cap), Offset(x2, centreY + cap), stroke)
+    }
+
+    fun drawY(index: Int, config: PlotErrorBars) {
+        val x = trace.xs[index]
+        val y = trace.ys[index]
+        if (!x.isFinite() || !y.isFinite()) return
+        val low = errorEndpoint(y, config.negative[index], yAxis, positive = false)
+        val high = errorEndpoint(y, config.positive[index], yAxis, positive = true)
+        if (!low.isFinite() || !high.isFinite()) return
+        val centreX = g.px(x)
+        val y1 = g.py(low)
+        val y2 = g.py(high)
+        val colour = barColor(index, config)
+        val stroke = config.thickness.dp.toPx()
+        val cap = config.capWidth.dp.toPx() / 2f
+        drawLine(colour, Offset(centreX, y1), Offset(centreX, y2), stroke)
+        drawLine(colour, Offset(centreX - cap, y1), Offset(centreX + cap, y1), stroke)
+        drawLine(colour, Offset(centreX - cap, y2), Offset(centreX + cap, y2), stroke)
+    }
+
+    trace.xs.indices.forEach { index ->
+        trace.errorX?.let { drawX(index, it) }
+        trace.errorY?.let { drawY(index, it) }
     }
 }
 
@@ -1149,6 +1278,9 @@ private fun hoverLines(
     x?.let { fields["x"] = hoverValue(figure.x, it) }
     y?.let { fields["y"] = hoverValue(figure.y, it) }
     z?.let { fields["z"] = PlotHoverValue(formatNumber(it, 0.0), it) }
+    (trace as? LineTrace)?.markerSizeValues?.getOrNull(pointIndex)?.let { size ->
+        fields["marker.size"] = PlotHoverValue(formatNumber(size, 0.0), size, PlotAxisType.Linear)
+    }
     text?.let { PlotHoverValue(plainPlotText(it)) }?.also {
         fields["text"] = it
         fields["hovertext"] = it

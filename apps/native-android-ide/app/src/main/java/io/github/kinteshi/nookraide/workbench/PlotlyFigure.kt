@@ -22,7 +22,7 @@ import kotlin.math.roundToLong
 /*
  * A Plotly figure (`application/vnd.plotly.v1+json`) read into what the native chart draws: one cartesian plot of
  * scatter, bar, histogram, box and heatmap traces, or one pie. Anything else (subplots, 3D, maps, annotations,
- * animations, error bars and unsupported text semantics) is left to plotly.js: [plotlyFigure] returns null for it.
+ * animations and unsupported text semantics) is left to plotly.js: [plotlyFigure] returns null for it.
  */
 
 enum class PlotAxisType { Linear, Log, Date, Category }
@@ -35,12 +35,25 @@ class PlotAxis(
     val range: ClosedFloatingPointRange<Double>?,
     val reversed: Boolean,
     val fixedRange: Boolean = false,
+    val tickValues: List<Double>? = null,
+    val tickText: List<String?>? = null,
+    val tickFormat: String? = null,
+    val tickPrefix: String = "",
+    val tickSuffix: String = "",
 ) {
-    fun label(value: Double, step: Double = 0.0): String = when (type) {
-        PlotAxisType.Category -> categories.getOrNull(value.roundToLong().toInt()) ?: ""
-        PlotAxisType.Date -> formatDate(value, step)
-        PlotAxisType.Log -> formatNumber(10.0.pow(value), 0.0)
-        PlotAxisType.Linear -> formatNumber(value, step)
+    fun decorateTick(label: String): String = tickPrefix + label + tickSuffix
+
+    fun label(value: Double, step: Double = 0.0): String {
+        val label = when (type) {
+            PlotAxisType.Category -> categories.getOrNull(value.roundToLong().toInt()) ?: ""
+            PlotAxisType.Date -> tickFormat?.let { formatPlotlyHoverDate(value, it) } ?: formatDate(value, step)
+            PlotAxisType.Log -> {
+                val number = 10.0.pow(value)
+                tickFormat?.let { formatPlotlyHoverNumber(number, it) } ?: formatNumber(number, 0.0)
+            }
+            PlotAxisType.Linear -> tickFormat?.let { formatPlotlyHoverNumber(value, it) } ?: formatNumber(value, step)
+        }
+        return decorateTick(label)
     }
 }
 
@@ -99,10 +112,26 @@ class LineTrace(
     val fill: PlotFill,
     val fillColor: Int,
     val hoverText: List<String?>?,
+    val markerSizes: FloatArray? = null,
+    val markerSizeValues: DoubleArray? = null,
+    val markerSymbols: List<PlotMarkerSymbol>? = null,
+    val markerOpacities: FloatArray? = null,
+    val errorX: PlotErrorBars? = null,
+    val errorY: PlotErrorBars? = null,
 ) : PlotTrace() {
     /** Ascending x lets long lines be thinned to a minimum and maximum per pixel column. */
     val sortedX: Boolean = (1 until xs.size).all { xs[it].isNaN() || xs[it - 1].isNaN() || xs[it] >= xs[it - 1] }
 }
+
+enum class PlotMarkerSymbol { Circle, Square, Diamond, Cross, X, TriangleUp, TriangleDown }
+
+data class PlotErrorBars(
+    val positive: DoubleArray,
+    val negative: DoubleArray,
+    val color: Int?,
+    val thickness: Float,
+    val capWidth: Float,
+)
 
 enum class PlotFill { None, ToZeroY, ToNextY }
 
@@ -149,6 +178,7 @@ class HeatmapTrace(
     val scale: PlotColorScale,
     val zMin: Double,
     val zMax: Double,
+    val showScale: Boolean = true,
 ) : PlotTrace() {
     override val color: Int get() = scale.at(0.5)
 }
@@ -178,6 +208,7 @@ class PlotFigure(
     val interaction: PlotInteractionConfig = PlotInteractionConfig(),
     val hoverMode: PlotHoverMode = PlotHoverMode.Closest,
     val textPolicy: PlotTextPolicy = PlotTextPolicy(),
+    val equalAspect: Boolean = false,
 ) {
     /**
      * Places bars and boxes among the traces not [hidden], as Plotly leaves legend-only traces out of stacks and
@@ -340,6 +371,247 @@ private fun validHoverDateFormat(spec: String): Boolean {
     return true
 }
 
+private fun validAxisTicks(axis: JsonObject, type: PlotAxisType, categoryLabels: List<String>): String? {
+    val modeElement = axis.get("tickmode")
+    if (modeElement != null && !modeElement.isJsonNull && modeElement.asStringOrNull() == null) {
+        return "Axis tick mode must be a string."
+    }
+    val mode = axis.str("tickmode")
+    if (mode != null && mode !in setOf("auto", "array")) return "Custom tick intervals are not supported."
+    val tickValues = axis.get("tickvals")
+    val tickText = axis.get("ticktext")
+    if (mode == "array" && (tickValues == null || tickValues.isJsonNull)) {
+        return "Array tick mode needs custom tick values."
+    }
+    if (tickValues != null && !tickValues.isJsonNull) {
+        if (!tickValues.isJsonArray || mode == "linear") return "Custom tick values must use array tick mode."
+        val values = tickValues.asJsonArray
+        if (values.any { it.isJsonNull || !it.isJsonPrimitive }) return "Custom tick values must be primitive values."
+        if (values.size() > 200) return "At most 200 custom axis ticks are supported."
+        val parsed = Values.of(tickValues)
+        val validValues = (0 until parsed.size).all { index ->
+            when (type) {
+                PlotAxisType.Category -> parsed.string(index) in categoryLabels
+                PlotAxisType.Date -> parsed.number(index) != null || parsed.string(index)?.let(::parsePlotDate) != null
+                PlotAxisType.Linear -> parsed.number(index) != null || parsed.string(index)?.toDoubleOrNull()?.isFinite() == true
+                PlotAxisType.Log -> (parsed.number(index) ?: parsed.string(index)?.toDoubleOrNull())?.let { it.isFinite() && it > 0.0 } == true
+            }
+        }
+        if (!validValues) return "Custom tick values do not match this axis type."
+        if (tickText != null && !tickText.isJsonNull &&
+            (!tickText.isJsonArray || tickText.asJsonArray.size() != values.size() ||
+                tickText.asJsonArray.any { !it.isJsonPrimitive || !it.asJsonPrimitive.isString || it.asString.length > 128 })
+        ) return "Custom tick labels must match the tick values."
+    } else if (tickText != null && !tickText.isJsonNull) {
+        return "Custom tick labels need custom tick values."
+    }
+    val formatElement = axis.get("tickformat")
+    if (formatElement != null && !formatElement.isJsonNull && formatElement.asStringOrNull() == null) {
+        return "Axis tick format must be a string."
+    }
+    val format = axis.str("tickformat")
+    if (format != null) {
+        val valid = when (type) {
+            PlotAxisType.Date -> validHoverDateFormat(format)
+            PlotAxisType.Category -> false
+            PlotAxisType.Linear, PlotAxisType.Log -> validHoverNumberFormat(format)
+        }
+        if (!valid) return "This axis tick format is not supported for this axis type."
+    }
+    for (key in listOf("tickprefix", "ticksuffix")) {
+        val value = axis.get(key)
+        if (value != null && !value.isJsonNull &&
+            (!value.isJsonPrimitive || !value.asJsonPrimitive.isString || value.asString.length > 64)
+        ) return "Axis tick prefixes and suffixes must be short strings."
+    }
+    if (axis.has("tick0") || axis.has("dtick")) return "Custom tick intervals are not supported."
+    return null
+}
+
+private fun supportedEqualAspect(layout: JsonObject): Boolean? {
+    val x = layout.obj("xaxis") ?: JsonObject()
+    val y = layout.obj("yaxis") ?: JsonObject()
+    if (listOf(x, y).any { axis ->
+            (axis.has("scaleanchor") && !axis.get("scaleanchor").isJsonNull && axis.str("scaleanchor") == null) ||
+                (axis.has("scaleratio") && axis.get("scaleratio")?.asDoubleOrNull() == null)
+        }
+    ) return null
+    val xAnchor = x.str("scaleanchor")
+    val yAnchor = y.str("scaleanchor")
+    if (xAnchor == null && yAnchor == null) {
+        if (x.has("constrain") || y.has("constrain")) return null
+        return false
+    }
+    val anchored = when {
+        xAnchor == "y" && yAnchor == null -> x
+        yAnchor == "x" && xAnchor == null -> y
+        else -> return null
+    }
+    if (anchored.str("constrain") != "domain") return null
+    if (listOf(x, y).any { it.has("constrain") && it.str("constrain") != "domain" }) return null
+    if (listOf(x, y).any { it !== anchored && it.has("scaleratio") }) return null
+    if (anchored.has("constraintoward")) return null
+    val ratio = anchored.get("scaleratio")?.asDoubleOrNull() ?: 1.0
+    if (ratio != 1.0) return null
+    if (x.str("type") !in setOf(null, "linear") || y.str("type") !in setOf(null, "linear")) return null
+    for (axis in listOf(x, y)) {
+        val domainElement = axis.get("domain")?.takeUnless(JsonElement::isJsonNull) ?: continue
+        val domain = domainElement.takeIf(JsonElement::isJsonArray)?.asJsonArray ?: return null
+        if (domain.size() != 2 || domain[0].asDoubleOrNull() != 0.0 || domain[1].asDoubleOrNull() != 1.0) return null
+    }
+    return true
+}
+
+private fun tracePointCount(trace: JsonObject): Int {
+    val x = Values.size(trace.get("x"))
+    val y = Values.size(trace.get("y"))
+    return when {
+        x > 0 && y > 0 -> min(x, y)
+        else -> max(x, y)
+    }
+}
+
+private fun markerReason(trace: JsonObject): String? {
+    val marker = trace.obj("marker") ?: return null
+    val count = tracePointCount(trace)
+    if (marker.has("coloraxis") && !marker.get("coloraxis").isJsonNull && marker.str("coloraxis") == null) {
+        return "Marker coloraxis must be a string."
+    }
+    val sizes = marker.get("size")
+    if (sizes != null && !sizes.isJsonNull) {
+        val values = Values.of(sizes)
+        if (!values.numeric || values.shape != null || values.size !in setOf(1, count) ||
+            (0 until values.size).any { values.number(it)?.let { n -> n.isFinite() && n >= 0.0 && n <= 200.0 } != true }
+        ) return "Marker sizes must be non-negative numeric values for each point."
+        val modeElement = marker.get("sizemode")
+        if (modeElement != null && !modeElement.isJsonNull && modeElement.asStringOrNull() == null) {
+            return "This marker size mode is not supported."
+        }
+        val mode = marker.str("sizemode")
+            ?: if (sizes.isJsonArray || sizes.isJsonObject) "area" else "diameter"
+        if (mode !in setOf("area", "diameter")) return "This marker size mode is not supported."
+        val sizeRef = marker.get("sizeref")?.asDoubleOrNull()
+        val sizeMin = marker.get("sizemin")?.asDoubleOrNull()
+        if (!(sizes.isJsonArray || sizes.isJsonObject) &&
+            (marker.has("sizemode") || marker.has("sizeref") || marker.has("sizemin"))
+        ) return "Per-point marker sizing options need an array of marker sizes."
+        if (marker.has("sizeref") && sizeRef == null || marker.has("sizemin") && sizeMin == null) {
+            return "Marker sizing limits must be numeric."
+        }
+        if (sizeRef != null && (!sizeRef.isFinite() || sizeRef <= 0.0)) return "Marker sizeref must be positive."
+        if (sizeMin != null && (!sizeMin.isFinite() || sizeMin < 0.0 || sizeMin > 200.0)) return "Marker sizemin is out of range."
+        val ref = sizeRef ?: 1.0
+        val minSize = sizeMin ?: 0.0
+        if ((0 until values.size).any { index ->
+                val value = values.number(index) ?: 0.0
+                val rendered = (if (mode == "area") kotlin.math.sqrt(value / ref) else value / ref).coerceAtLeast(minSize)
+                !rendered.isFinite() || rendered > 200.0
+            }
+        ) return "Rendered marker sizes must not exceed 200 px."
+    } else if (marker.has("sizemode") || marker.has("sizeref") || marker.has("sizemin")) {
+        return "Marker sizing options need explicit marker sizes."
+    }
+
+    val symbols = marker.get("symbol")
+    if (symbols != null && !symbols.isJsonNull) {
+        val values = Values.of(symbols)
+        val supported = setOf("circle", "square", "diamond", "cross", "x", "triangle-up", "triangle-down")
+        if (values.shape != null || values.size !in setOf(1, count) || (0 until values.size).any { values.string(it) !in supported }) {
+            return "This marker symbol is not supported."
+        }
+    }
+    if (marker.has("showscale") && marker.get("showscale")?.asBooleanOrNull() == null) {
+        return "Marker showscale must be boolean."
+    }
+    val colorscale = marker.get("colorscale")
+    if (colorscale != null && !colorscale.isJsonNull && colorScaleOf(colorscale) == null) {
+        return "This marker color scale is not supported."
+    }
+    val markerColors = marker.get("color")
+    if (markerColors != null && !markerColors.isJsonNull && !markerColors.isJsonPrimitive) {
+        val values = Values.of(markerColors)
+        if (values.shape != null || values.size !in setOf(1, count)) return "Marker colors must have one value per point."
+        val numeric = values.size > 0 && (0 until values.size).all { values.number(it) != null }
+        if (!numeric && (0 until values.size).any { parsePlotColor(values.string(it)) == null }) {
+            return "Per-point marker colors must be valid colors or numeric values."
+        }
+    }
+    val opacity = marker.get("opacity")
+    if (opacity != null && !opacity.isJsonNull) {
+        val values = Values.of(opacity)
+        if (!values.numeric || values.shape != null || values.size !in setOf(1, count) ||
+            (0 until values.size).any { values.number(it)?.let { n -> n.isFinite() && n in 0.0..1.0 } != true }
+        ) return "Marker opacity must be between 0 and 1 for each point."
+    }
+    val cauto = marker.get("cauto")?.asBooleanOrNull() ?: true
+    val cmin = marker.get("cmin")?.asDoubleOrNull()
+    val cmax = marker.get("cmax")?.asDoubleOrNull()
+    if (marker.has("cauto") && marker.get("cauto")?.asBooleanOrNull() == null) return "Marker cauto must be boolean."
+    if (marker.has("cmin") && cmin == null || marker.has("cmax") && cmax == null) {
+        return "Marker color limits must be numeric."
+    }
+    if ((!cauto && (cmin == null || cmax == null || !cmin.isFinite() || !cmax.isFinite() || cmax <= cmin)) ||
+        (cauto && (cmin != null || cmax != null))
+    ) return "Fixed marker color limits need cauto=false and an increasing cmin and cmax."
+    if (marker.has("cmid")) return "Marker color midpoints are not supported."
+    if (marker.has("reversescale") && marker.get("reversescale")?.asBooleanOrNull() != false) {
+        return "Reversed marker color scales are not supported."
+    }
+    if (nonEmpty(marker.get("line"))) return "Marker outline styling is not supported."
+    return null
+}
+
+private fun errorBarReason(error: JsonObject?, key: String, traceType: String, count: Int): String? {
+    val visible = error?.get("visible")
+    if (visible != null && !visible.isJsonNull && visible.asBooleanOrNull() == null) {
+        return "$key error-bar visibility must be boolean."
+    }
+    if (error == null || error.get("visible")?.asBooleanOrNull() == false) return null
+    if (traceType !in setOf("scatter", "scattergl")) return "Error bars are only supported on scatter traces."
+    val allowed = setOf("visible", "type", "symmetric", "array", "arrayminus", "value", "color", "thickness", "width", "copy_ystyle")
+    if (error.keySet().any { it !in allowed }) return "This $key error-bar configuration is not supported."
+    if (error.has("type") && !error.get("type").isJsonNull && error.str("type") == null) {
+        return "$key error-bar type must be a string."
+    }
+    if (error.str("type") !in setOf(null, "data")) return "Only data-unit $key error bars are supported."
+    if (error.has("copy_ystyle") && error.get("copy_ystyle")?.asBooleanOrNull() == null) {
+        return "$key copy_ystyle must be boolean."
+    }
+    if (error.get("copy_ystyle")?.asBooleanOrNull() == true) return "Copied error-bar styles are not supported."
+    val symmetric = error.get("symmetric")?.asBooleanOrNull() ?: true
+    if (error.has("symmetric") && error.get("symmetric")?.asBooleanOrNull() == null) {
+        return "$key error-bar symmetry must be boolean."
+    }
+    if (symmetric && error.has("arrayminus")) return "Asymmetric error bars need symmetric=false."
+    val array = error.get("array")
+    val minus = error.get("arrayminus")
+    val value = error.get("value")
+    if ((array != null || minus != null) && value != null) return "Specify either $key error arrays or a scalar value."
+    if (minus != null && array == null) return "Asymmetric $key errors need positive and negative arrays."
+    if (!symmetric && value != null) return "Asymmetric $key errors need positive and negative arrays."
+    fun validErrorValues(element: JsonElement): Boolean {
+        if (element.isJsonPrimitive && element.asJsonPrimitive.isNumber) {
+            return element.asDouble.isFinite() && element.asDouble >= 0.0
+        }
+        val values = Values.of(element)
+        return values.numeric && values.shape == null && values.size in setOf(1, count) &&
+            (0 until values.size).all { values.number(it)?.let { n -> n.isFinite() && n >= 0.0 } == true }
+    }
+    if (array != null && !validErrorValues(array)) return "$key error arrays must contain non-negative numbers for each point."
+    if (minus != null && !validErrorValues(minus)) return "$key arrayminus values must contain non-negative numbers for each point."
+    if (value != null && !validErrorValues(value)) return "$key error value must be a non-negative number."
+    val color = error.get("color")
+    if (color != null && !color.isJsonNull &&
+        (!color.isJsonPrimitive || !color.asJsonPrimitive.isString || parsePlotColor(color.asString) == null)
+    ) return "$key error-bar color is not supported."
+    for (field in listOf("thickness", "width")) {
+        val number = error.get(field)?.asDoubleOrNull()
+        if (error.has(field) && number == null) return "$key error-bar $field must be numeric."
+        if (number != null && (!number.isFinite() || number < 0.0 || number > 20.0)) return "$key error-bar $field is out of range."
+    }
+    return null
+}
+
 private fun validHoverToken(token: String): Boolean {
     val split = token.indexOfFirst { it == ':' || it == '|' }
     val field = if (split < 0) token else token.substring(0, split)
@@ -347,7 +619,7 @@ private fun validHoverToken(token: String): Boolean {
     if (!Regex("""[a-zA-Z][a-zA-Z0-9.]*(?:\[\d+])?""").matches(field)) return false
     return when (token.getOrNull(split)) {
         null -> true
-        ':' -> field in setOf("x", "y", "z", "value", "percent") && format?.let(::validHoverNumberFormat) == true
+        ':' -> field in setOf("x", "y", "z", "value", "percent", "marker.size") && format?.let(::validHoverNumberFormat) == true
         '|' -> field in setOf("x", "y") && format?.let(::validHoverDateFormat) == true
         else -> false
     }
@@ -516,6 +788,8 @@ private fun plotTextConfig(trace: JsonObject, type: String, values: List<String?
 fun plotlyNativeSupportReason(figure: JsonObject): String? {
     val data = figure.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
         ?: return "The figure has no Plotly data array."
+    val traces = data.mapNotNull { it.takeIf(JsonElement::isJsonObject)?.asJsonObject }
+    if (traces.size != data.size()) return "A trace is not a Plotly object."
     val layout = figure.obj("layout") ?: JsonObject()
     val hoverMode = hoverMode(layout) ?: return "This hover mode is not supported."
     if (textPolicy(layout) == null) return "This uniform-text policy is not supported."
@@ -527,19 +801,84 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     if (layout.has("dragmode") && !layout.get("dragmode").isJsonNull &&
         (dragmode == null || dragmode !in setOf("zoom", "pan"))
     ) return "This drag mode is not supported."
+    fun axisData(axis: String): List<Values> = traces.mapNotNull { trace ->
+        trace.get(axis)?.let(Values::of)
+            ?: if (axis == "x" && trace.str("type") == "box" && !trace.has("x")) {
+                Values.ofStrings(listOf(boxName(trace, traces.indexOf(trace))))
+            } else null
+    }
+    val xData = axisData("x")
+    val yData = axisData("y")
+    val xTypeForAspect = axisType(layout.obj("xaxis") ?: JsonObject(), xData)
+    val yTypeForAspect = axisType(layout.obj("yaxis") ?: JsonObject(), yData)
+    if (supportedEqualAspect(layout) == null) return "This fixed-aspect axis configuration is not supported."
+    if (supportedEqualAspect(layout) == true &&
+        (xTypeForAspect != PlotAxisType.Linear || yTypeForAspect != PlotAxisType.Linear)
+    ) return "Fixed-aspect axes need linear numeric data."
     for (axisName in listOf("xaxis", "yaxis")) {
         val axis = layout.obj(axisName) ?: continue
-        if (nonEmpty(axis.get("matches")) || nonEmpty(axis.get("scaleanchor"))) return "Linked and fixed-aspect axes are not supported."
+        if (nonEmpty(axis.get("matches"))) return "Linked axes are not supported."
+        if (axis.has("fixedrange") && axis.get("fixedrange")?.asBooleanOrNull() == null) {
+            return "Axis fixedrange must be boolean."
+        }
+        val type = if (axisName == "xaxis") xTypeForAspect else yTypeForAspect
+        val axisLabels = categories(axis, if (axisName == "xaxis") xData else yData)
+        validAxisTicks(axis, type, axisLabels)?.let { return it }
         if (nonEmpty(axis.get("rangeselector")) || nonEmpty(axis.get("rangeslider"))) return "Axis range controls are not supported."
         if (nonEmpty(axis.get("uirevision"))) return "Independent axis revisions are not supported."
     }
     if (nonEmpty(layout.obj("legend")?.get("uirevision"))) return "Independent legend state revisions are not supported."
-    val traces = data.mapNotNull { it.takeIf(JsonElement::isJsonObject)?.asJsonObject }
-    if (traces.size != data.size()) return "A trace is not a Plotly object."
     if (traces.isEmpty()) return "The figure has no traces."
     val types = traces.map { it.str("type") ?: "scatter" }
     types.firstOrNull { it !in NATIVE_TYPES }?.let { return "Trace type '$it' is not supported." }
     if ("pie" in types && traces.size != 1) return "Pie charts cannot be combined with other traces."
+    for ((trace, type) in traces.zip(types)) {
+        if (trace.str("coloraxis") != null && type != "heatmap") {
+            return "Only heatmap traces use a trace-level color axis."
+        }
+        if (trace.obj("marker")?.str("coloraxis") != null && type !in setOf("scatter", "scattergl", "bar")) {
+            return "Marker color axes are not supported for '$type' traces."
+        }
+    }
+    if (layout.keySet().any { Regex("""coloraxis\d+""").matches(it) }) return "Multiple color axes are not supported."
+    val colorAxisRefs = traces.flatMap { trace ->
+        listOfNotNull(trace.str("coloraxis"), trace.obj("marker")?.str("coloraxis")).distinct()
+    }.distinct()
+    if (colorAxisRefs.size > 1) return "Multiple color axes are not supported."
+    val sharedColorAxis = colorAxisRefs.singleOrNull()
+    if (sharedColorAxis != null) {
+        val colorAxis = layout.obj(sharedColorAxis)
+            ?: layout.obj("template")?.obj("layout")?.obj(sharedColorAxis)
+            ?: return "The shared color axis is missing from the layout."
+        val auto = colorAxis.get("cauto")?.asBooleanOrNull() ?: true
+        val cmin = colorAxis.get("cmin")?.asDoubleOrNull()
+        val cmax = colorAxis.get("cmax")?.asDoubleOrNull()
+        if (colorAxis.has("cauto") && colorAxis.get("cauto")?.asBooleanOrNull() == null) {
+            return "Shared color-axis cauto must be boolean."
+        }
+        if (colorAxis.has("cmin") && cmin == null || colorAxis.has("cmax") && cmax == null) {
+            return "Shared color-axis limits must be numeric."
+        }
+        if (!auto && (cmin == null || cmax == null || !cmin.isFinite() || !cmax.isFinite() || cmax <= cmin)) {
+            return "A fixed shared color axis needs an increasing cmin and cmax."
+        }
+        if (nonEmpty(colorAxis.get("cmid"))) return "A shared color midpoint is not supported."
+        if (colorAxis.has("reversescale") && colorAxis.get("reversescale")?.asBooleanOrNull() != false) {
+            return "Reversed shared color scales are not supported."
+        }
+        if (nonEmpty(colorAxis.get("colorbar"))) return "Custom color-bar styling is not supported."
+        if (colorAxis.has("showscale") && colorAxis.get("showscale")?.asBooleanOrNull() == null) {
+            return "Shared color-axis showscale must be boolean."
+        }
+        val colorscale = colorAxis.get("colorscale")
+        if (colorscale != null && !colorscale.isJsonNull && colorScaleOf(colorscale) == null) {
+            return "This shared color scale is not supported."
+        }
+    }
+    val heatmapTraces = traces.filter { (it.str("type") ?: "scatter") == "heatmap" }
+    if (heatmapTraces.size > 1 && (sharedColorAxis == null || heatmapTraces.any { it.str("coloraxis") != sharedColorAxis })) {
+        return "Multiple heatmaps need one shared color axis."
+    }
     if ("pie" in types && hoverMode !in setOf(PlotHoverMode.Closest, PlotHoverMode.Off)) return "Shared hover modes are not supported for pie charts."
     if (hoverMode != PlotHoverMode.Closest && hoverMode != PlotHoverMode.Off && types.any { it == "box" || it == "heatmap" }) {
         return "Shared hover modes are not supported for box or heatmap traces."
@@ -547,7 +886,17 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     val barOrientations = mutableSetOf<String>()
     for ((trace, type) in traces.zip(types)) {
         if ((trace.str("xaxis") ?: "x") != "x" || (trace.str("yaxis") ?: "y") != "y") return "Additional trace axes are not supported."
-        if (listOf("error_x", "error_y").any { trace.obj(it)?.let { e -> e.get("visible")?.asBooleanOrNull() != false && (e.has("array") || e.has("value")) } == true }) return "Error bars are not supported."
+        if (trace.has("coloraxis") && !trace.get("coloraxis").isJsonNull && trace.str("coloraxis") == null) {
+            return "Trace coloraxis must be a string."
+        }
+        if (nonEmpty(trace.get("opacity"))) return "Trace-wide opacity is not supported for '$type' traces."
+        for (key in listOf("error_x", "error_y")) {
+            errorBarReason(trace.obj(key), key, type, tracePointCount(trace))?.let { return it }
+            val axisType = if (key == "error_x") xTypeForAspect else yTypeForAspect
+            if (axisType == PlotAxisType.Category && trace.obj(key)?.get("visible")?.asBooleanOrNull() != false &&
+                trace.obj(key)?.let(::nonEmpty) == true
+            ) return "Error bars cannot use category axes."
+        }
         if (nonEmpty(trace.get("hoverlabel"))) return "Custom hover-label styling is not supported."
         val hoverInfoElement = trace.get("hoverinfo")
         if (hoverInfoElement != null && !hoverInfoElement.isJsonNull &&
@@ -570,7 +919,7 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
         if (type in setOf("histogram", "box") && (templates?.size ?: 0) > 1) return "Per-point hover templates cannot be mapped to aggregated '$type' traces."
         val referencedFields = templates.orEmpty().filterNotNull().flatMap(::hoverTemplateFields).toSet()
         val templateFields = when (type) {
-            "scatter", "scattergl" -> setOf("x", "y", "text", "hovertext", "name", "fullData.name", "customdata")
+            "scatter", "scattergl" -> setOf("x", "y", "text", "hovertext", "marker.size", "name", "fullData.name", "customdata")
             "bar" -> setOf("x", "y", "text", "hovertext", "name", "fullData.name", "customdata")
             "histogram" -> setOf("x", "y", "name", "fullData.name")
             "box" -> setOf("x", "y", "name", "fullData.name")
@@ -593,6 +942,29 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
         if (referencedFields.any { it == "customdata" || it.startsWith("customdata[") } && !hasCustomData) {
             return "Hover-template custom data is missing from '$type' trace data."
         }
+        val marker = trace.obj("marker")
+        val markerColor = marker?.get("color")?.takeIf { !it.isJsonPrimitive }?.let(Values::of)
+        val numericColor = markerColor?.let { values ->
+            values.size > 0 && (0 until values.size).all { values.number(it) != null }
+        } == true
+        val markerAxisName = marker?.str("coloraxis")
+        val heatmapSharesScale = markerAxisName != null &&
+            heatmapTraces.any { it.str("coloraxis") == markerAxisName }
+        val showsScale = marker?.get("showscale")?.asBooleanOrNull()
+            ?: sharedColorAxis?.let { name ->
+                (layout.obj(name) ?: layout.obj("template")?.obj("layout")?.obj(name))
+                    ?.get("showscale")?.asBooleanOrNull()
+            }
+            ?: true
+        val heatmapBarVisible = heatmapSharesScale &&
+            heatmapTraces.any { it.get("showscale")?.asBooleanOrNull() != false } &&
+            sharedColorAxis?.let { name ->
+                (layout.obj(name) ?: layout.obj("template")?.obj("layout")?.obj(name))
+                    ?.get("showscale")?.asBooleanOrNull() != false
+            } != false
+        if (numericColor && showsScale && !heatmapBarVisible) {
+            return "Numeric marker colors need a color bar, which is not supported without a shared heatmap scale."
+        }
         if (trace.has("customdata") && type !in setOf("scatter", "scattergl", "bar", "heatmap", "pie")) {
             return "Custom hover data is not supported for '$type' traces."
         }
@@ -606,10 +978,22 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
                 if (trace.str("fill") !in setOf(null, "none", "tozeroy", "tonexty")) return "This scatter fill mode is not supported."
                 if (trace.has("stackgroup")) return "Stacked scatter traces are not supported."
                 if (trace.obj("line")?.str("shape") !in setOf(null, "linear")) return "This scatter line shape is not supported."
-                if (trace.obj("marker")?.get("size")?.let { !it.isJsonPrimitive } == true) return "Per-point marker sizes are not supported."
+                markerReason(trace)?.let { return it }
+                val marker = trace.obj("marker")
+                if (marker?.get("colorbar")?.let(::nonEmpty) == true) return "Custom marker color bars are not supported."
+                if (marker?.has("coloraxis") == true && marker.has("colorscale")) {
+                    return "A shared marker color axis cannot be combined with a local color scale."
+                }
+                if (marker?.str("coloraxis") != null && (marker.has("cmin") || marker.has("cmax"))) {
+                    return "A shared marker color axis cannot be combined with local color bounds."
+                }
             }
             "bar" -> {
                 if (trace.has("base") || trace.has("width") || trace.has("offset")) return "Custom bar geometry is not supported."
+                markerReason(trace)?.let { return it }
+                if (trace.obj("marker")?.has("opacity") == true) {
+                    return "Per-point marker opacity is not supported on bars."
+                }
                 barOrientations += trace.str("orientation") ?: "v"
             }
             "histogram" -> {
@@ -617,6 +1001,9 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
                 if (listOf("histfunc", "histnorm").any { trace.str(it).orEmpty() !in setOf("", "count") }) return "This histogram aggregation is not supported."
                 if (trace.obj("cumulative")?.get("enabled")?.asBooleanOrNull() == true) return "Cumulative histograms are not supported."
                 if (trace.has("hovertext") || trace.has("text") || trace.has("customdata")) return "Per-sample histogram hover data cannot be mapped to aggregated bins."
+                if (marker?.get("color")?.let { !it.isJsonPrimitive } == true || marker?.has("opacity") == true) {
+                    return "Per-point histogram marker styling is not supported."
+                }
                 barOrientations += if (trace.has("y")) "h" else "v"
             }
             "box" -> {
@@ -625,7 +1012,44 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
                 if (trace.str("boxpoints") in setOf("all", "suspectedoutliers")) return "Individual box-plot points are not supported."
                 if (trace.has("hovertext") || trace.has("text")) return "Per-sample box-plot hover text is not supported."
             }
-            "heatmap" -> if (!trace.has("z")) return "Heatmap traces need z values."
+            "heatmap" -> {
+                if (!trace.has("z")) return "Heatmap traces need z values."
+                if (trace.obj("colorbar")?.let(::nonEmpty) == true) return "Custom heatmap color bars are not supported."
+                if (trace.has("zmid")) return "Heatmap color midpoints are not supported."
+                if (trace.has("coloraxis") && (trace.has("zmin") || trace.has("zmax"))) {
+                    return "Shared color axes cannot be combined with per-trace heatmap bounds."
+                }
+                if (trace.has("coloraxis") && trace.has("colorscale")) {
+                    return "A shared heatmap color axis cannot be combined with a local color scale."
+                }
+                if (trace.has("reversescale") && trace.get("reversescale")?.asBooleanOrNull() != false) {
+                    return "Reversed heatmap color scales are not supported."
+                }
+                val colorscale = trace.get("colorscale")
+                if (colorscale != null && !colorscale.isJsonNull && colorScaleOf(colorscale) == null) {
+                    return "This heatmap color scale is not supported."
+                }
+                if (trace.has("zmin") || trace.has("zmax")) {
+                    val low = trace.get("zmin")?.asDoubleOrNull()
+                    val high = trace.get("zmax")?.asDoubleOrNull()
+                    if (trace.has("zmin") && low == null || trace.has("zmax") && high == null) {
+                        return "Heatmap color bounds must be numeric."
+                    }
+                    if ((low != null && !low.isFinite()) || (high != null && !high.isFinite()) ||
+                        (low != null && high != null && high <= low)
+                    ) return "Heatmap color bounds must be finite and increasing."
+                    val z = Values.of(trace.get("z"))
+                    val finite = (0 until z.size).mapNotNull(z::number).filter(Double::isFinite)
+                    val effectiveLow = low ?: finite.minOrNull()
+                    val effectiveHigh = high ?: finite.maxOrNull()
+                    if (effectiveLow != null && effectiveHigh != null && effectiveHigh < effectiveLow) {
+                        return "Heatmap color bounds do not contain a valid range."
+                    }
+                }
+                if (trace.has("showscale") && trace.get("showscale")?.asBooleanOrNull() == null) {
+                    return "Heatmap showscale must be boolean."
+                }
+            }
             "pie" -> if (!trace.has("values")) return "Pie traces need values."
         }
     }
@@ -642,6 +1066,74 @@ fun plotlyNativeSupported(figure: JsonObject): Boolean = plotlyNativeSupportReas
 
 /** [figure] read for the native chart, or null when plotly.js should draw it. */
 fun plotlyFigure(figure: JsonObject): PlotFigure? = runCatching { readFigure(figure) }.getOrNull()
+
+private fun readMarkerSizes(marker: JsonObject?, count: Int): Pair<Float, FloatArray?> {
+    val size = marker?.get("size") ?: return 6f to null
+    val values = Values.of(size)
+    if (size.isJsonPrimitive) return (values.number(0) ?: 6.0).toFloat() to null
+    val mode = marker.str("sizemode") ?: "area"
+    val sizeRef = marker.get("sizeref")?.asDoubleOrNull() ?: 1.0
+    val minSize = marker.get("sizemin")?.asDoubleOrNull() ?: 0.0
+    val sizes = FloatArray(count) { index ->
+        val value = values.number(index) ?: values.number(0) ?: 0.0
+        val diameter = if (mode == "area") kotlin.math.sqrt(value / sizeRef) else value / sizeRef
+        max(diameter, minSize).toFloat()
+    }
+    return 6f to sizes
+}
+
+private fun readMarkerSizeValues(marker: JsonObject?, count: Int): DoubleArray? {
+    val size = marker?.get("size")?.takeUnless(JsonElement::isJsonNull) ?: return null
+    val values = Values.of(size)
+    return DoubleArray(count) { values.number(it) ?: values.number(0) ?: 6.0 }
+}
+
+private fun readMarkerSymbols(marker: JsonObject?, count: Int): List<PlotMarkerSymbol>? {
+    val element = marker?.get("symbol")?.takeUnless(JsonElement::isJsonNull) ?: return null
+    val values = Values.of(element)
+    val source = if (element.isJsonPrimitive) 1 else count
+    val symbols = List(source) { values.string(it) ?: values.string(0).orEmpty() }
+    return symbols.map { symbol ->
+        when (symbol) {
+            "circle" -> PlotMarkerSymbol.Circle
+            "square" -> PlotMarkerSymbol.Square
+            "diamond" -> PlotMarkerSymbol.Diamond
+            "cross" -> PlotMarkerSymbol.Cross
+            "x" -> PlotMarkerSymbol.X
+            "triangle-up" -> PlotMarkerSymbol.TriangleUp
+            else -> PlotMarkerSymbol.TriangleDown
+        }
+    }
+}
+
+private fun readMarkerOpacities(marker: JsonObject?, count: Int): FloatArray? {
+    val element = marker?.get("opacity")?.takeUnless(JsonElement::isJsonNull) ?: return null
+    val values = Values.of(element)
+    return FloatArray(count) { (values.number(it) ?: values.number(0) ?: 1.0).toFloat() }
+}
+
+private fun readErrorBars(error: JsonObject?, count: Int): PlotErrorBars? {
+    if (error == null || error.get("visible")?.asBooleanOrNull() == false) return null
+    fun values(key: String, fallback: JsonElement? = null): DoubleArray {
+        val element = error.get(key) ?: fallback
+        if (element == null) return DoubleArray(count)
+        if (element.isJsonPrimitive && element.asJsonPrimitive.isNumber) {
+            return DoubleArray(count) { element.asDouble }
+        }
+        val array = Values.of(element)
+        return DoubleArray(count) { index -> array.number(index) ?: array.number(0) ?: 0.0 }
+    }
+    val symmetric = error.get("symmetric")?.asBooleanOrNull() ?: true
+    val plus = values("array", error.get("value"))
+    val minus = if (symmetric) plus.copyOf() else values("arrayminus")
+    return PlotErrorBars(
+        positive = plus,
+        negative = minus,
+        color = error.get("color")?.asStringOrNull()?.let(::parsePlotColor),
+        thickness = (error.get("thickness")?.asDoubleOrNull() ?: 1.5).toFloat(),
+        capWidth = (error.get("width")?.asDoubleOrNull() ?: 8.0).toFloat(),
+    )
+}
 
 private fun readFigure(figure: JsonObject): PlotFigure? {
     if (!plotlyNativeSupported(figure)) return null
@@ -733,6 +1225,29 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
 
     val sequential = template?.obj("layout")?.obj("colorscale")?.get("sequential")?.let(::colorScaleOf) ?: PlotColorScale.PLASMA
     val read = mutableListOf<PlotTrace>()
+    val sharedColorAxisName = traces.asSequence().mapNotNull { trace ->
+        trace.str("coloraxis") ?: trace.obj("marker")?.str("coloraxis")
+    }.distinct().singleOrNull()
+    val sharedColorAxis = sharedColorAxisName?.let { layout.obj(it) ?: template?.obj("layout")?.obj(it) }
+    val sharedColorRange = sharedColorAxis?.let { colorAxis ->
+        val auto = colorAxis.get("cauto")?.asBooleanOrNull() ?: true
+        if (!auto) {
+            (colorAxis.get("cmin")?.asDoubleOrNull() ?: return null) to
+                (colorAxis.get("cmax")?.asDoubleOrNull() ?: return null)
+        } else {
+            val values = traces.filter { trace ->
+                (trace.str("coloraxis") ?: trace.obj("marker")?.str("coloraxis")) == sharedColorAxisName
+            }.flatMap { trace ->
+                val type = trace.str("type") ?: "scatter"
+                val element = if (type == "heatmap") trace.get("z") else trace.obj("marker")?.get("color")
+                val array = Values.of(element)
+                (0 until array.size).mapNotNull(array::number).filter(Double::isFinite)
+            }
+            val low = values.minOrNull()
+            val high = values.maxOrNull()
+            if (low != null && high != null) low to high else null
+        }
+    }
     traces.forEachIndexed { index, trace ->
         val type = trace.str("type") ?: "scatter"
         val name = plainPlotText(trace.str("name") ?: "trace $index")
@@ -741,12 +1256,31 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         if (trace.get("visible")?.asBooleanOrNull() == false) return@forEachIndexed
         val marker = trace.obj("marker")
         val line = trace.obj("line")
+        val markerColorValues = marker?.get("color")?.takeIf { !it.isJsonPrimitive }?.let(Values::of)
+        val markerColorNumbers = markerColorValues?.takeIf { values ->
+            values.size > 0 && (0 until values.size).all { values.number(it) != null }
+        }
+        val markerColorAxis = marker?.str("coloraxis")?.let { layout.obj(it) ?: template?.obj("layout")?.obj(it) }
         val base = marker?.get("color")?.asStringOrNull()?.let(::parsePlotColor)
             ?: line?.get("color")?.asStringOrNull()?.let(::parsePlotColor)
             ?: colorway[read.size % colorway.size]
         val scale = (marker?.get("colorscale")?.let(::colorScaleOf)
-            ?: marker?.str("coloraxis")?.let { layout.obj(it)?.get("colorscale")?.let(::colorScaleOf) }) ?: sequential
-        val pointColors = marker?.get("color")?.takeIf { !it.isJsonPrimitive }?.let { pointColors(Values.of(it), scale) }
+            ?: markerColorAxis?.get("colorscale")?.let(::colorScaleOf)) ?: sequential
+        val markerBounds = when {
+            markerColorAxis != null -> sharedColorRange
+            marker?.get("cauto")?.asBooleanOrNull() == false ->
+                (marker.get("cmin")?.asDoubleOrNull() ?: 0.0) to (marker.get("cmax")?.asDoubleOrNull() ?: 1.0)
+            markerColorNumbers != null -> {
+                val nums = (0 until markerColorNumbers.size).mapNotNull(markerColorNumbers::number)
+                (nums.minOrNull() ?: 0.0) to (nums.maxOrNull() ?: 1.0)
+            }
+            else -> null
+        }
+        val pointColors = markerColorValues?.let { values ->
+            pointColors(values, scale, markerBounds)?.let { colors ->
+                if (colors.size == 1 && tracePointCount(trace) > 1) IntArray(tracePointCount(trace)) { colors[0] } else colors
+            }
+        }
         val hoverText = (trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull) ?: trace.get("text"))?.let(Values::of)
             ?.let { v -> List(v.size) { v.string(it) } }
         val visibleText = if (trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull) != null) {
@@ -766,16 +1300,23 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                     "tonexty" -> PlotFill.ToNextY
                     else -> PlotFill.None
                 }
+                val (markerSize, markerSizes) = readMarkerSizes(marker, n)
                 read += LineTrace(
                     name, base, legend, hidden, x.copyOf(n), y.copyOf(n),
                     lines = "lines" in mode, markers = "markers" in mode,
                     lineWidth = (line?.get("width")?.asDoubleOrNull() ?: 2.0).toFloat(),
                     dashed = line?.str("dash").let { it != null && it != "solid" },
-                    markerSize = (marker?.get("size")?.asDoubleOrNull() ?: 6.0).toFloat(),
+                    markerSize = markerSize,
                     pointColors = pointColors?.takeIf { it.size >= n },
                     fill = fill,
                     fillColor = trace.str("fillcolor")?.let(::parsePlotColor) ?: withAlpha(base, 0.5f),
                     hoverText = hoverText,
+                    markerSizes = markerSizes,
+                    markerSizeValues = readMarkerSizeValues(marker, n),
+                    markerSymbols = readMarkerSymbols(marker, n),
+                    markerOpacities = readMarkerOpacities(marker, n),
+                    errorX = readErrorBars(trace.obj("error_x"), n),
+                    errorY = readErrorBars(trace.obj("error_y"), n),
                 ).also {
                     it.hover = hoverConfig(trace, hoverText)
                     it.text = plotTextConfig(trace, type, visibleText)
@@ -813,18 +1354,22 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 val (rows, columns) = zValues.shape ?: return null
                 val z = Array(rows) { r -> DoubleArray(columns) { c -> zValues.number(r * columns + c) ?: Double.NaN } }
                 val heatScale = trace.get("colorscale")?.let(::colorScaleOf)
-                    ?: trace.str("coloraxis")?.let { layout.obj(it)?.get("colorscale")?.let(::colorScaleOf) }
+                    ?: trace.str("coloraxis")?.let { (layout.obj(it) ?: template?.obj("layout")?.obj(it))?.get("colorscale")?.let(::colorScaleOf) }
                     ?: template?.obj("data")?.getAsJsonArray("heatmap")?.firstOrNull()?.asJsonObject?.get("colorscale")?.let(::colorScaleOf)
                     ?: sequential
                 val finite = z.flatMap { row -> row.filter { it.isFinite() } }
-                val coloraxis = trace.str("coloraxis")?.let { layout.obj(it) }
-                val zMin = trace.get("zmin")?.asDoubleOrNull() ?: coloraxis?.get("cmin")?.asDoubleOrNull() ?: finite.minOrNull() ?: 0.0
-                val zMax = trace.get("zmax")?.asDoubleOrNull() ?: coloraxis?.get("cmax")?.asDoubleOrNull() ?: finite.maxOrNull() ?: 1.0
+                val coloraxis = trace.str("coloraxis")?.let { layout.obj(it) ?: template?.obj("layout")?.obj(it) }
+                val bounds = if (coloraxis != null) sharedColorRange else null
+                val zMin = bounds?.first ?: trace.get("zmin")?.asDoubleOrNull() ?: finite.minOrNull() ?: 0.0
+                val zMax = bounds?.second ?: trace.get("zmax")?.asDoubleOrNull() ?: finite.maxOrNull() ?: 1.0
                 read += HeatmapTrace(
                     name, false, hidden,
                     edges(if (trace.has("x")) xs(trace, columns) else DoubleArray(columns) { it.toDouble() }, columns),
                     edges(if (trace.has("y")) ys(trace, rows) else DoubleArray(rows) { it.toDouble() }, rows),
                     z, heatScale, zMin, zMax,
+                    showScale = trace.get("showscale")?.asBooleanOrNull()
+                        ?: coloraxis?.get("showscale")?.asBooleanOrNull()
+                        ?: true,
                 ).also {
                     it.hover = hoverConfig(trace, hoverText)
                     it.text = plotTextConfig(trace, type, visibleText)
@@ -845,7 +1390,21 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 if (a.isNaN() || b.isNaN()) null else if (a <= b) a..b else b..a
             }
         val axisTitle = json.get("title")?.let { if (it.isJsonObject) it.asJsonObject.str("text") else it.asStringOrNull() }?.let(::plainPlotText)
-        return PlotAxis(type, axisTitle, categories, range, reversed, json.get("fixedrange")?.asBooleanOrNull() == true)
+        val index = categories.withIndex().associate { it.value to it.index.toDouble() }
+        val tickValues = json.get("tickvals")?.takeIf(JsonElement::isJsonArray)?.let { element ->
+            val values = Values.of(element)
+            List(values.size) { i -> coordinate(values, i, type, index) }.takeIf { valuesList -> valuesList.all(Double::isFinite) }
+        }
+        val tickText = json.get("ticktext")?.takeIf(JsonElement::isJsonArray)?.asJsonArray?.map { it.asStringOrNull() }
+        return PlotAxis(
+            type, axisTitle, categories, range, reversed,
+            json.get("fixedrange")?.asBooleanOrNull() == true,
+            tickValues,
+            tickText,
+            json.str("tickformat"),
+            json.str("tickprefix").orEmpty(),
+            json.str("ticksuffix").orEmpty(),
+        )
     }
     val legendTraces = read.count { it.showLegend && it !is HeatmapTrace }
     return PlotFigure(
@@ -868,6 +1427,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         ),
         hoverMode = hoverMode(layout) ?: PlotHoverMode.Closest,
         textPolicy = textPolicy,
+        equalAspect = supportedEqualAspect(layout) == true,
     ).also { plot -> plot.arrange(plot.traces.indices.filter { plot.traces[it].hidden }.toSet()) }
 }
 
@@ -1180,6 +1740,8 @@ class PlotColorScale(private val stops: List<Pair<Double, Int>>) {
         return mix(c0, c1, f)
     }
 
+    fun reversed(): PlotColorScale = PlotColorScale(stops.map { (position, color) -> (1.0 - position) to color }.reversed())
+
     companion object {
         val PLASMA = PlotColorScale(
             listOf("#0d0887", "#46039f", "#7201a8", "#9c179e", "#bd3786", "#d8576b", "#ed7953", "#fb9f3a", "#fdca26", "#f0f921")
@@ -1193,26 +1755,37 @@ class PlotColorScale(private val stops: List<Pair<Double, Int>>) {
 }
 
 private fun colorScaleOf(element: JsonElement): PlotColorScale? {
-    if (element.isJsonPrimitive) return when (element.asString.lowercase().removeSuffix("_r")) {
-        "viridis" -> PlotColorScale.VIRIDIS
-        "plasma" -> PlotColorScale.PLASMA
-        else -> null
+    if (element.isJsonPrimitive) {
+        val name = element.asString.lowercase()
+        val reversed = name.endsWith("_r")
+        val scale = when (name.removeSuffix("_r")) {
+            "viridis" -> PlotColorScale.VIRIDIS
+            "plasma" -> PlotColorScale.PLASMA
+            else -> return null
+        }
+        return if (reversed) scale.reversed() else scale
     }
     if (!element.isJsonArray) return null
-    val stops = element.asJsonArray.mapNotNull { stop ->
-        val pair = stop.takeIf(JsonElement::isJsonArray)?.asJsonArray?.takeIf { it.size() == 2 } ?: return@mapNotNull null
-        val color = parsePlotColor(pair[1].asStringOrNull()) ?: return@mapNotNull null
-        pair[0].asDouble to color
+    val stops = element.asJsonArray.map { stop ->
+        val pair = stop.takeIf(JsonElement::isJsonArray)?.asJsonArray?.takeIf { it.size() == 2 } ?: return null
+        val position = pair[0].asDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..1.0 } ?: return null
+        val color = parsePlotColor(pair[1].asStringOrNull()) ?: return null
+        position to color
     }
-    return if (stops.size >= 2) PlotColorScale(stops) else null
+    if (stops.size < 2 || stops.zipWithNext().any { (a, b) -> b.first < a.first }) return null
+    return PlotColorScale(stops)
 }
 
-private fun pointColors(values: Values, scale: PlotColorScale): IntArray? {
+private fun pointColors(
+    values: Values,
+    scale: PlotColorScale,
+    bounds: Pair<Double, Double>? = null,
+): IntArray? {
     if (values.size == 0) return null
     if (values.numeric) {
         val finite = (0 until values.size).mapNotNull(values::number)
-        val lo = finite.minOrNull() ?: return null
-        val hi = finite.maxOrNull() ?: return null
+        val lo = bounds?.first ?: finite.minOrNull() ?: return null
+        val hi = bounds?.second ?: finite.maxOrNull() ?: return null
         return IntArray(values.size) { i -> values.number(i)?.let { scale.at(if (hi == lo) 0.5 else (it - lo) / (hi - lo)) } ?: 0 }
     }
     return IntArray(values.size) { parsePlotColor(values.string(it)) ?: 0 }
@@ -1283,6 +1856,13 @@ fun plotTicks(axis: PlotAxis, from: Double, to: Double, lengthPx: Float, spacing
     val lo = min(from, to)
     val hi = max(from, to)
     if (!(hi > lo) || lengthPx <= 0) return emptyList()
+    axis.tickValues?.let { values ->
+        return values.mapIndexedNotNull { index, value ->
+            if (value !in lo..hi) return@mapIndexedNotNull null
+            val label = axis.tickText?.getOrNull(index) ?: axis.label(value)
+            PlotTick(value, if (axis.tickText != null) axis.decorateTick(label) else label)
+        }.take(200)
+    }
     val target = max(2, (lengthPx / spacingPx).toInt())
     return when (axis.type) {
         PlotAxisType.Category -> {

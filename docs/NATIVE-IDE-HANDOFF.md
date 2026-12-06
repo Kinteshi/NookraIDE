@@ -26,10 +26,12 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   ordinary inline dragging remains notebook scrolling. **Batch 100** implements G48 hover modes, trace-specific
   hover-info, common hover templates/customdata and bounded numeric/date formatting. **Batch 101** implements G49
   native bar/heatmap/scatter/pie labels, generated `text_auto` templates, placement, formatting, contrast and fit
-  policy; unsupported label semantics retain plotly.js with an explanation. The tablet UI was not checked for batches
-  100–101, and current local changes have no matching CI run. **Next: G52** scientific fidelity, or G51
-  selection/box-lasso interactions. Scientific fidelity, selection, native widget callbacks and eventual library
-  extraction remain separate scopes.
+  policy; unsupported label semantics retain plotly.js with an explanation. **Batch 102** implements G52 scientific
+  fidelity: explicit axis ticks and units, linear equal-aspect geometry, shared colour normalization, per-point
+  scatter marker sizing/symbols/opacity, and scatter error bars, with explicit fallback for unsupported combinations.
+  The tablet UI was not checked for batches 100–102, and current local changes have no matching CI run.
+  **Next: G51** selection/box-lasso interactions. Selection, native widget callbacks and eventual library extraction
+  remain separate scopes.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was

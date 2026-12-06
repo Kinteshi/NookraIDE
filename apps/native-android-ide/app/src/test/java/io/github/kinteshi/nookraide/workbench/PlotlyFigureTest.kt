@@ -1,5 +1,6 @@
 package io.github.kinteshi.nookraide.workbench
 
+import androidx.compose.ui.geometry.Rect
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.junit.Assert.assertArrayEquals
@@ -48,7 +49,89 @@ class PlotlyFigureTest {
             """{"data":[{"type":"scatter3d","x":[1],"y":[2]}],"config":{"staticPlot":true}}""",
         ).asJsonObject
         assertNotNull(plotlyNativeSupportReason(staticUnsupported))
-        assertEquals("Linked and fixed-aspect axes are not supported.", plotlyNativeSupportReason(json("heatmap")))
+        assertNull(plotlyNativeSupportReason(json("heatmap")))
+        assertTrue(plotlyFigure(json("heatmap"))!!.equalAspect)
+        val area = equalAspectArea(Rect(0f, 0f, 200f, 100f), 0.0..4.0, 0.0..4.0)
+        assertEquals(Rect(50f, 0f, 150f, 100f), area)
+    }
+
+    @Test
+    fun rendersExplicitAxisTicksUnitsAndFormatting() {
+        val source = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1,2],"y":[0.125,0.25]}],"layout":{"xaxis":{"tickmode":"array","tickvals":[1,2],"ticktext":["low","high"],"tickprefix":"[","ticksuffix":"]"},"yaxis":{"tickformat":".1%"}}}""",
+        ).asJsonObject
+        val parsed = plotlyFigure(source)!!
+        assertEquals(listOf(1.0, 2.0), parsed.x.tickValues)
+        assertEquals(listOf("[low]", "[high]"), plotTicks(parsed.x, 0.0, 3.0, 300f).map { it.label })
+        assertEquals("12.5%", parsed.y.label(0.125))
+
+        val invalid = source.deepCopy().also {
+            it.getAsJsonObject("layout").getAsJsonObject("yaxis").addProperty("tickformat", "%Q")
+        }
+        assertEquals("This axis tick format is not supported for this axis type.", plotlyNativeSupportReason(invalid))
+    }
+
+    @Test
+    fun appliesSharedColorLimitsToEveryHeatmap() {
+        val source = JsonParser.parseString(
+            """{"data":[{"type":"heatmap","coloraxis":"coloraxis","z":[[0,10]]},{"type":"heatmap","coloraxis":"coloraxis","z":[[100,200]]}],"layout":{"coloraxis":{"cauto":false,"cmin":0,"cmax":200,"colorscale":[[0,"#000000"],[1,"#ffffff"]],"showscale":false}}}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(source))
+        val heatmaps = plotlyFigure(source)!!.traces.filterIsInstance<HeatmapTrace>()
+        assertEquals(2, heatmaps.size)
+        assertTrue(heatmaps.all { it.zMin == 0.0 && it.zMax == 200.0 && !it.showScale })
+
+        val invalid = source.deepCopy().also {
+            it.getAsJsonObject("layout").getAsJsonObject("coloraxis").addProperty("cmax", -1)
+        }
+        assertEquals("A fixed shared color axis needs an increasing cmin and cmax.", plotlyNativeSupportReason(invalid))
+
+        val automatic = JsonParser.parseString(
+            """{"data":[{"type":"heatmap","coloraxis":"coloraxis","z":[[0,10]]},{"type":"heatmap","coloraxis":"coloraxis","z":[[100,200]]}],"layout":{"coloraxis":{"colorscale":"viridis"}}}""",
+        ).asJsonObject
+        val automaticHeatmaps = plotlyFigure(automatic)!!.traces.filterIsInstance<HeatmapTrace>()
+        assertTrue(automaticHeatmaps.all { it.zMin == 0.0 && it.zMax == 200.0 })
+
+        val mixed = JsonParser.parseString(
+            """{"data":[{"type":"scatter","mode":"markers","x":[0,1],"y":[1,2],"marker":{"coloraxis":"coloraxis","color":[0,100],"showscale":false}},{"type":"heatmap","coloraxis":"coloraxis","z":[[50,200]]}],"layout":{"coloraxis":{"cauto":false,"cmin":0,"cmax":200,"colorscale":[[0,"#000000"],[1,"#ffffff"]],"showscale":false}}}""",
+        ).asJsonObject
+        val mapped = plotlyFigure(mixed)!!
+        val markerColors = (mapped.traces.first() as LineTrace).pointColors!!
+        assertEquals(0xFF000000.toInt(), markerColors[0])
+        assertEquals(0xFF7F7F7F.toInt(), markerColors[1])
+    }
+
+    @Test
+    fun readsMarkerSizingSymbolsOpacityAndErrorBars() {
+        val source = JsonParser.parseString(
+            """{"data":[{"type":"scatter","mode":"markers","x":[1,2],"y":[3,4],"marker":{"size":[4,9],"sizemode":"area","symbol":["circle","diamond"],"opacity":[0.25,1]},"error_y":{"array":[1,2],"arrayminus":[0.5,1],"symmetric":false}}]}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(source))
+        val trace = plotlyFigure(source)!!.traces.single() as LineTrace
+        assertEquals(2f, trace.markerSizes!![0], 0f)
+        assertEquals(3f, trace.markerSizes[1], 0f)
+        assertEquals(listOf(PlotMarkerSymbol.Circle, PlotMarkerSymbol.Diamond), trace.markerSymbols)
+        assertEquals(0.25f, trace.markerOpacities!![0], 0f)
+        assertEquals(0.5, trace.errorY!!.negative[0], 0.0)
+        assertEquals(2.0, trace.errorY.positive[1], 0.0)
+
+        val invalid = source.deepCopy().also {
+            it.getAsJsonArray("data").first().asJsonObject.getAsJsonObject("marker").addProperty("opacity", 2)
+        }
+        assertEquals("Marker opacity must be between 0 and 1 for each point.", plotlyNativeSupportReason(invalid))
+    }
+
+    @Test
+    fun unsupportedFixedAspectAndTickInputsKeepTheWebViewFallback() {
+        val ratio = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1,2],"y":[3,4]}],"layout":{"xaxis":{"scaleanchor":"y","scaleratio":2,"constrain":"domain"}}}""",
+        ).asJsonObject
+        assertEquals("This fixed-aspect axis configuration is not supported.", plotlyNativeSupportReason(ratio))
+
+        val badTicks = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":["a","b"],"y":[1,2]}],"layout":{"xaxis":{"tickmode":"array","tickvals":[1,2]}}}""",
+        ).asJsonObject
+        assertEquals("Custom tick values do not match this axis type.", plotlyNativeSupportReason(badTicks))
     }
 
     @Test
@@ -221,11 +304,11 @@ class PlotlyFigureTest {
 
     @Test
     fun leavesWhatItCannotDrawToPlotlyJs() {
-        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "error_bars", "violin", "bubble", "heatmap")) {
+        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "violin")) {
             assertFalse(name, plotlyNativeSupported(json(name)))
             assertNull(name, plotlyFigure(json(name)))
         }
-        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4")) {
+        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4", "error_bars", "bubble", "heatmap")) {
             assertTrue("$name: ${plotlyNativeSupportReason(json(name))}", plotlyNativeSupported(json(name)))
         }
     }
@@ -381,10 +464,7 @@ class PlotlyFigureTest {
 
     @Test
     fun readsHeatmapsAndPies() {
-        val heatJson = json("heatmap").deepCopy().also {
-            it.getAsJsonObject("layout").getAsJsonObject("xaxis").remove("scaleanchor")
-        }
-        val heat = plotlyFigure(heatJson)!!
+        val heat = figure("heatmap")
         val trace = heat.traces.single() as HeatmapTrace
         assertEquals(2, trace.z.size)
         assertArrayEquals(doubleArrayOf(3.0, 4.0, 5.0), trace.z[1], 0.0)
