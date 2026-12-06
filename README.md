@@ -71,7 +71,9 @@ debugging run in the guest, so they're only there when it's connected.
 In current source builds, ordinary Markdown previews are drawn natively and follow the editor when opened beside it.
 Previews that need HTML rendering keep the WebView. Supported Plotly notebook outputs are interactive native charts.
 Use the output's **Open in plot viewer** action for a full-screen chart, then **Share** to send its current view as a PNG.
-Figures the native chart can't draw are still shown with plotly.js in the notebook.
+Native hover honors closest, x/y and unified modes, off, and supported hover-info/templates with custom data and
+numeric/date formatting. Figures needing unsupported chart or hover behavior are still shown with plotly.js in the
+notebook, with the reason shown beside the fallback.
 
 ## Updating
 

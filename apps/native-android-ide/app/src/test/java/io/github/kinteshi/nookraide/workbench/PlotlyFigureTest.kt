@@ -86,6 +86,120 @@ class PlotlyFigureTest {
     }
 
     @Test
+    fun readsHoverModesAndPerPointTemplateData() {
+        val source = JsonParser.parseString(
+            """{"data":[{"type":"scatter","name":"series","x":[1,2],"y":[3,4],"hovertext":["first","second"],"customdata":[["a",10],["b",20]],"hoverinfo":"none","hovertemplate":"%{x:.1f} %{text} %{customdata[1]}<extra>%{fullData.name}</extra>"}],"layout":{"hovermode":"x unified"}}""",
+        ).asJsonObject
+
+        assertNull(plotlyNativeSupportReason(source))
+        val parsed = plotlyFigure(source)!!
+        val trace = parsed.traces.single()
+        assertEquals(PlotHoverMode.XUnified, parsed.hoverMode)
+        assertEquals("none", trace.hover.info)
+        assertEquals("first", trace.hover.textAt(0))
+        assertEquals(listOf("a", "10"), trace.hover.customDataAt(0))
+        assertEquals(listOf("b", "20"), trace.hover.customDataAt(1))
+        assertEquals("%{x:.1f} %{text} %{customdata[1]}<extra>%{fullData.name}</extra>", trace.hover.templateAt(0))
+    }
+
+    @Test
+    fun supportsEachHoverModeAndMapsPieRowsAfterLabelAggregation() {
+        val modes = mapOf(
+            "closest" to PlotHoverMode.Closest,
+            "x" to PlotHoverMode.X,
+            "y" to PlotHoverMode.Y,
+            "x unified" to PlotHoverMode.XUnified,
+            "y unified" to PlotHoverMode.YUnified,
+            "false" to PlotHoverMode.Off,
+        )
+        for ((mode, expected) in modes) {
+            val layoutValue = if (mode == "false") "false" else "\"$mode\""
+            val source = JsonParser.parseString(
+                """{"data":[{"type":"scatter","x":[1],"y":[2]}],"layout":{"hovermode":$layoutValue}}""",
+            ).asJsonObject
+            assertEquals(expected, plotlyFigure(source)!!.hoverMode)
+        }
+
+        val pie = JsonParser.parseString(
+            """{"data":[{"type":"pie","labels":["same","same","other"],"values":[1,2,4],"hovertext":["first","second","third"],"customdata":[["a"],["b"],["c"]],"hovertemplate":["%{label} %{customdata[0]}","%{label} %{customdata[0]}","%{label} %{customdata[0]}"]}]}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(pie))
+        val trace = plotlyFigure(pie)!!.pie!!
+        assertEquals(listOf("same", "other"), trace.labels)
+        assertEquals("first", trace.hover.textAt(0))
+        assertEquals("third", trace.hover.textAt(1))
+        assertEquals(listOf("a"), trace.hover.customDataAt(0))
+        assertEquals(listOf("c"), trace.hover.customDataAt(1))
+        assertEquals("%{label} %{customdata[0]}", trace.hover.templateAt(1))
+    }
+
+    @Test
+    fun formatsCommonHoverTemplateValuesAndLeavesMissingDataBlank() {
+        val fields = mapOf(
+            "x" to PlotHoverValue("1234.5", 1234.5, PlotAxisType.Linear),
+            "text" to PlotHoverValue("sample"),
+            "name" to PlotHoverValue("series"),
+            "fullData.name" to PlotHoverValue("series"),
+        )
+        assertEquals(
+            listOf("x=1,234.50 sample", "series"),
+            formatPlotlyHoverTemplate("x=%{x:,.2f} %{text}<extra>%{fullData.name}</extra>", fields, listOf("a")),
+        )
+        assertEquals(
+            listOf("2024-01-01"),
+            formatPlotlyHoverTemplate(
+                "%{x|%Y-%m-%d}",
+                mapOf("x" to PlotHoverValue("2024-01-01", 1_704_067_200_000.0, PlotAxisType.Date)),
+                emptyList(),
+            ),
+        )
+        assertEquals(
+            listOf("Mon 1"),
+            formatPlotlyHoverTemplate(
+                "%{x|%a %w}",
+                mapOf("x" to PlotHoverValue("2024-01-01", 1_704_067_200_000.0, PlotAxisType.Date)),
+                emptyList(),
+            ),
+        )
+        assertEquals(
+            listOf("12.5%"),
+            formatPlotlyHoverTemplate(
+                "%{y:.1%}",
+                mapOf("y" to PlotHoverValue("0.125", 0.125, PlotAxisType.Linear)),
+                emptyList(),
+            ),
+        )
+        assertEquals(listOf("1234.5"), formatPlotlyHoverTemplate("%{x} %{customdata[2]}", fields, listOf("a")))
+    }
+
+    @Test
+    fun unsupportedHoverTemplatesAndValuesExplainNativeFallback() {
+        val unsupportedField = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1],"y":[2],"hovertemplate":"%{q}"}]}""",
+        ).asJsonObject
+        assertEquals(
+            "Hover-template field 'q' is not supported for 'scatter' traces.",
+            plotlyNativeSupportReason(unsupportedField),
+        )
+        val invalidHoverInfo = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1],"y":[2],"hoverinfo":3}]}""",
+        ).asJsonObject
+        assertEquals("This hover-info value is not supported.", plotlyNativeSupportReason(invalidHoverInfo))
+        val invalidFormatting = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1],"y":[2],"hovertemplate":"%{x|%Q}"}]}""",
+        ).asJsonObject
+        assertEquals("This hover-template syntax is not supported.", plotlyNativeSupportReason(invalidFormatting))
+        val missingCustomData = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1],"y":[2],"hovertemplate":"%{customdata[0]}"}]}""",
+        ).asJsonObject
+        assertEquals("Hover-template custom data is missing from 'scatter' trace data.", plotlyNativeSupportReason(missingCustomData))
+        val scalarCustomData = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":[1],"y":[2],"customdata":7}]}""",
+        ).asJsonObject
+        assertEquals("Custom hover data must be an array.", plotlyNativeSupportReason(scalarCustomData))
+    }
+
+    @Test
     fun zoomLeavesFixedAxesUnchanged() {
         val json = JsonParser.parseString(
             """{"data":[{"type":"scatter","x":[1,2],"y":[3,4]}],"layout":{"xaxis":{"range":[0,10],"fixedrange":true},"yaxis":{"range":[0,10]}}}""",

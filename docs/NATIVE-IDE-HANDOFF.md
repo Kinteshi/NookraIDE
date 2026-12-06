@@ -23,8 +23,11 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   G50/G47: native compatibility reasons are surfaced beside the plotly.js fallback, supported static/scroll/drag
   configuration and fixed axes are respected, and chart state is shared between inline and expanded views using output
   identity, `uirevision` and trace `uid`. The expanded viewer has an on-demand zoom/pan/box-zoom/autoscale/reset menu;
-  ordinary inline dragging remains notebook scrolling. G48 hover semantics and formatting are selected for Batch 100.
-  Scientific fidelity, selection, native widget callbacks and eventual library extraction remain separate scopes.
+  ordinary inline dragging remains notebook scrolling. **Batch 100** implements G48 hover modes, trace-specific
+  hover-info, common hover templates/customdata and bounded numeric/date formatting; unsupported hover semantics retain
+  plotly.js with an explanation. The tablet UI was not checked for this batch, and current local changes have no
+  matching CI run. **Next: G49**, native labels/text, using G48's hover formatter as a basis. Scientific fidelity,
+  selection, native widget callbacks and eventual library extraction remain separate scopes.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was

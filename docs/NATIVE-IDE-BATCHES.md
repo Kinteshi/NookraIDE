@@ -3773,6 +3773,27 @@ Clippy completed with four pre-existing warnings (`tmpdir.rs` iterator use and `
 `git diff --check` passed. No tablet UI check or guest/app installation was done. The latest listed CI success remains
 on `958917b`; these local changes have no matching CI run.
 
+## 100. Native Plotly hover modes and templates (G48; 12-06; done locally)
+
+Native hit testing now honors closest, x, y, x-unified, y-unified and off hover modes. Shared modes select the
+nearest original point per trace along the requested axis; they do not interpolate or use the renderer's decimated
+line geometry. Hover-info is checked against each trace type. Supported templates substitute x/y/z, name, text,
+pie label/value/percent and customdata, including `<extra>`, bounded numeric formats and common UTC date directives.
+Pie hover arrays/customdata follow the native renderer's existing duplicate-label aggregation. Taps and the existing
+mouse/stylus hover path use the same formatter.
+
+Figures whose hover modes, fields, data mapping or template syntax cannot be drawn faithfully keep the plotly.js
+fallback, including a concise reason. Per-sample templates for aggregated histograms/boxes, custom box hover text and
+unsupported format syntax deliberately fall back rather than silently showing approximate details.
+
+**Found on second pass:** generic field validation alone could accept a field absent on a particular trace, hide its
+tooltip, or format a category index as a number. The capability gate now validates fields/data by trace type, handles
+missing customdata as blank, retains source-row hover data when pie labels are summed, and uses the category label.
+**Tests:** 19 `PlotlyFigureTest` cases cover all hover modes, template/customdata parsing, fallback reasons, numeric
+and date formatting, and pie-row aggregation. The full app suite passed 486 tests (484 passed, 2 skipped),
+`assembleDebug` succeeded, and `git diff --check` passed. No tablet UI check or guest/app installation was done; the
+latest listed CI run is on an earlier commit and there is no matching run for these local changes.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3807,7 +3828,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | | G45 | Done in 94 | S–M | Plain Markdown file preview uses the cells' native renderer; HTML fallback remains |
 | **14. Native Plotly follow-ups** (research, 98) | G50 | Done in 99 | M | Honest capability/fallback reporting, supported interaction config, identity/revision-based state across updates and expanded view; template defaults remain scoped for later fidelity work |
 | | G47 | Done in 99 | M | On-demand expanded toolbar for zoom/pan/rectangle zoom, autoscale and reset; fixed axes, scroll arbitration, keyboard-accessible controls excluded from PNG export |
-| | G48 | Batch 100 | L | **Selected next:** closest/x/y/unified/off hover; Express templates/customdata, common numeric/date formatting and touch/pen inspection; shared formatter with G49 |
+| | G48 | Done in 100 | L | Closest/x/y/unified/off hover; trace-specific hover-info and supported Express templates/customdata with bounded numeric/date formatting; unsupported semantics retain plotly.js |
 | | G49 | – | L | **Next:** native bar/heatmap labels, then scatter/pie text; generated `text_auto` attributes, placement, contrast and fit policy; depends on formatter from G48 |
 | | G52 | – | L | **Next:** scientific fidelity: tick units/values, aspect/axis constraints and shared colour limits, marker size/symbol/opacity and error bars; use G50's support policy |
 | | G51 | – | L | Box/lasso/click selection for supported traces, original point IDs and selected styling; depends on G47 modes and G50 identity/state; local use needs no kernel |

@@ -85,6 +85,7 @@ import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /** The part of the data the chart shows; null fields follow autorange. */
@@ -170,6 +171,16 @@ internal class PlotlyInteractionState {
 
 /** What a tap or the mouse points at, drawn as a tooltip. */
 private class PlotHover(val at: Offset, val color: Int, val lines: List<String>)
+
+private data class PlotHoverHit(
+    val traceIndex: Int,
+    val at: Offset,
+    val color: Int,
+    val distance: Float,
+    val x: Double?,
+    val y: Double?,
+    val lines: List<String>,
+)
 
 /** Where the plot area sat at the last draw, for gestures to map pixels back to data. */
 private class PlotGeometry {
@@ -814,7 +825,63 @@ private fun DrawScope.drawTooltip(hover: PlotHover, measurer: TextMeasurer, styl
 
 // Hit testing -----------------------------------------------------------------------------------------------------
 
+private fun hoverValue(axis: PlotAxis, coordinate: Double): PlotHoverValue {
+    val number = when (axis.type) {
+        PlotAxisType.Category -> null
+        PlotAxisType.Log -> 10.0.pow(coordinate)
+        else -> coordinate
+    }
+    return PlotHoverValue(axis.label(coordinate), number, axis.type)
+}
+
+private fun hoverLines(
+    figure: PlotFigure,
+    trace: PlotTrace,
+    index: Int,
+    x: Double?,
+    y: Double?,
+    z: Double? = null,
+    text: String? = null,
+    extras: Map<String, PlotHoverValue> = emptyMap(),
+    pointIndex: Int = index,
+    unifiedMode: PlotHoverMode? = null,
+): List<String> {
+    val hover = trace.hover
+    val fields = mutableMapOf<String, PlotHoverValue>()
+    x?.let { fields["x"] = hoverValue(figure.x, it) }
+    y?.let { fields["y"] = hoverValue(figure.y, it) }
+    z?.let { fields["z"] = PlotHoverValue(formatNumber(it, 0.0), it) }
+    text?.let { PlotHoverValue(plainPlotText(it)) }?.also {
+        fields["text"] = it
+        fields["hovertext"] = it
+    }
+    fields["name"] = PlotHoverValue(trace.name)
+    fields["fullData.name"] = PlotHoverValue(trace.name)
+    fields.putAll(extras)
+    val customData = hover.customDataAt(pointIndex)
+    hover.templateAt(pointIndex)?.let { template ->
+        return formatPlotlyHoverTemplate(template, fields, customData).orEmpty()
+    }
+    val info = hover.info ?: "all"
+    if (info == "none" || info == "skip") return emptyList()
+    val selected = if (info == "all") setOf("x", "y", "z", "text", "name", "label", "value", "percent") else info.split('+').toSet()
+    val lines = mutableListOf<String>()
+    val coordinates = listOfNotNull(
+        fields["x"]?.takeIf { "x" in selected && unifiedMode != PlotHoverMode.XUnified }?.label,
+        fields["y"]?.takeIf { "y" in selected && unifiedMode != PlotHoverMode.YUnified }?.label,
+    )
+    if (coordinates.isNotEmpty()) lines += coordinates.joinToString(", ")
+    if ("z" in selected) fields["z"]?.label?.let(lines::add)
+    if ("text" in selected) fields["text"]?.label?.let(lines::add)
+    if ("label" in selected) fields["label"]?.label?.let(lines::add)
+    if ("value" in selected) fields["value"]?.label?.let(lines::add)
+    if ("percent" in selected) fields["percent"]?.label?.let(lines::add)
+    if ("name" in selected && trace.name.isNotEmpty() && figure.traces.size > 1) lines.add(0, trace.name)
+    return lines
+}
+
 private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: Offset, radius: Float): PlotHover? {
+    if (figure.hoverMode == PlotHoverMode.Off) return null
     figure.pie?.let { pie ->
         val centre = g.area.center
         val r = g.area.width / 2
@@ -827,28 +894,60 @@ private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: O
             while (angle < start) angle += 360
             while (angle > start + 360) angle -= 360
             if (angle <= start + sweep) {
-                return PlotHover(at, pie.colors[i], listOf(pie.labels[i], formatNumber(pie.values[i], 0.0), formatNumber(pie.values[i] / total * 100, 0.1) + "%"))
+                val value = pie.values[i]
+                val ratio = value / total
+                val percent = ratio * 100
+                val extras = mapOf(
+                    "label" to PlotHoverValue(pie.labels[i]),
+                    "value" to PlotHoverValue(formatNumber(value, 0.0), value),
+                    "percent" to PlotHoverValue(formatNumber(percent, 0.1) + "%", ratio),
+                )
+                val lines = hoverLines(figure, pie, i, null, null, text = pie.hover.textAt(i), extras = extras, pointIndex = i)
+                return lines.takeIf { it.isNotEmpty() }?.let { PlotHover(at, pie.colors[i], it) }
             }
         }
         return null
     }
     if (!g.area.contains(at)) return null
-    var best: PlotHover? = null
-    var bestDistance = Float.MAX_VALUE
-    fun named(trace: PlotTrace, lines: List<String>) = if (trace.name.isNotEmpty() && figure.traces.size > 1) listOf(trace.name) + lines else lines
+    val hits = mutableListOf<PlotHoverHit>()
+    fun canImprove(traceIndex: Int, distance: Float): Boolean = if (figure.hoverMode == PlotHoverMode.Closest) {
+        hits.firstOrNull()?.distance?.let { distance < it } ?: true
+    } else {
+        hits.firstOrNull { it.traceIndex == traceIndex }?.let { distance < it.distance } ?: true
+    }
+    fun addHit(traceIndex: Int, p: Offset, color: Int, distance: Float, x: Double?, y: Double?, lines: () -> List<String>) {
+        val existing = hits.indexOfFirst { it.traceIndex == traceIndex }
+        val previous = hits.getOrNull(existing)
+        if (figure.hoverMode == PlotHoverMode.Closest) {
+            if (previous != null && previous.distance <= distance) return
+            if (hits.firstOrNull()?.distance?.let { it <= distance } == true) return
+            hits.clear()
+        } else {
+            if (previous != null && previous.distance <= distance) return
+            if (previous != null) hits.removeAt(existing)
+        }
+        val rendered = lines()
+        if (rendered.isNotEmpty()) hits += PlotHoverHit(traceIndex, p, color, distance, x, y, rendered)
+    }
     figure.traces.forEachIndexed { index, trace ->
         if (index in hidden) return@forEachIndexed
         when (trace) {
             is LineTrace -> for (i in trace.xs.indices) {
                 if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
                 val p = Offset(g.px(trace.xs[i]), g.py(trace.ys[i]))
-                // Lines answer to the x under the finger, as Plotly's "x" hover does; markers alone to the nearest point.
-                val d = if (trace.lines && !trace.markers) abs(p.x - at.x) + abs(p.y - at.y) * 0.25f else hypot(p.x - at.x, p.y - at.y)
-                if (d < bestDistance && d < radius * 2) {
-                    bestDistance = d
-                    val lines = mutableListOf("${figure.x.label(trace.xs[i])}, ${figure.y.label(trace.ys[i])}")
-                    trace.hoverText?.getOrNull(i)?.let { lines += plainPlotText(it) }
-                    best = PlotHover(p, trace.pointColors?.getOrNull(i) ?: trace.color, named(trace, lines))
+                val mode = figure.hoverMode
+                val d = when (mode) {
+                    PlotHoverMode.X, PlotHoverMode.XUnified -> abs(p.x - at.x)
+                    PlotHoverMode.Y, PlotHoverMode.YUnified -> abs(p.y - at.y)
+                    else -> if (trace.lines && !trace.markers) abs(p.x - at.x) + abs(p.y - at.y) * 0.25f else hypot(p.x - at.x, p.y - at.y)
+                }
+                if (d < radius * 2 && canImprove(index, d)) addHit(
+                    index, p, trace.pointColors?.getOrNull(i) ?: trace.color, d, trace.xs[i], trace.ys[i],
+                ) {
+                    hoverLines(
+                        figure, trace, i, trace.xs[i], trace.ys[i], text = trace.hoverText?.getOrNull(i),
+                        pointIndex = i, unifiedMode = figure.hoverMode,
+                    )
                 }
             }
             is BarTrace -> for (i in trace.start.indices) {
@@ -856,31 +955,39 @@ private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: O
                 val rect = if (trace.horizontal) Rect(g.px(trace.low[i]), g.py(trace.end[i]), g.px(trace.high[i]), g.py(trace.start[i]))
                 else Rect(g.px(trace.start[i]), g.py(trace.high[i]), g.px(trace.end[i]), g.py(trace.low[i]))
                 val normal = Rect(min(rect.left, rect.right), min(rect.top, rect.bottom), max(rect.left, rect.right), max(rect.top, rect.bottom))
-                if (normal.inflate(2f).contains(at)) {
-                    val positionAxis = if (trace.horizontal) figure.y else figure.x
-                    val valueAxis = if (trace.horizontal) figure.x else figure.y
-                    val position = if (trace.binWidth > 0 && positionAxis.type != PlotAxisType.Category) {
-                        "${positionAxis.label(trace.positions[i] - trace.binWidth / 2)} – ${positionAxis.label(trace.positions[i] + trace.binWidth / 2)}"
-                    } else positionAxis.label(trace.positions[i])
-                    val lines = mutableListOf("$position: ${valueAxis.label(trace.values[i])}")
-                    trace.hoverText?.getOrNull(i)?.let { lines += plainPlotText(it) }
-                    best = PlotHover(Offset(normal.center.x, if (trace.horizontal) normal.center.y else normal.top), trace.pointColors?.getOrNull(i) ?: trace.color, named(trace, lines))
-                    bestDistance = 0f
+                val x = if (trace.horizontal) trace.values[i] else trace.positions[i]
+                val y = if (trace.horizontal) trace.positions[i] else trace.values[i]
+                val sharedDistance = when (figure.hoverMode) {
+                    PlotHoverMode.X, PlotHoverMode.XUnified -> abs(g.px(x) - at.x)
+                    PlotHoverMode.Y, PlotHoverMode.YUnified -> abs(g.py(y) - at.y)
+                    else -> Float.MAX_VALUE
+                }
+                val inside = normal.inflate(2f).contains(at)
+                val distance = if (figure.hoverMode == PlotHoverMode.Closest) 0f else sharedDistance
+                if ((inside || sharedDistance < radius * 2) && canImprove(index, distance)) {
+                    val p = Offset(normal.center.x, if (trace.horizontal) normal.center.y else normal.top)
+                    addHit(index, p, trace.pointColors?.getOrNull(i) ?: trace.color, distance, x, y) {
+                        hoverLines(
+                            figure, trace, i, x, y, text = trace.hoverText?.getOrNull(i),
+                            pointIndex = i, unifiedMode = figure.hoverMode,
+                        )
+                    }
                 }
             }
             is BoxTrace -> for (box in trace.boxes) {
                 val centre = g.px(box.position + trace.offset)
                 val half = abs(g.px(box.position + trace.offset + trace.halfWidth) - centre)
-                if (abs(at.x - centre) <= half && bestDistance > 0f) {
-                    val y = figure.y
-                    best = PlotHover(
-                        Offset(centre, g.py(box.median)), trace.color,
-                        named(trace, listOf("max ${y.label(box.max)}", "q3 ${y.label(box.q3)}", "median ${y.label(box.median)}", "q1 ${y.label(box.q1)}", "min ${y.label(box.min)}", "n = ${box.count}")),
-                    )
-                    bestDistance = 0f
+                if (abs(at.x - centre) <= half) {
+                    val x = box.position + trace.offset
+                    if (canImprove(index, 0f)) addHit(index, Offset(centre, g.py(box.median)), trace.color, 0f, x, box.median) {
+                        if (trace.hover.templateAt(index) == null && trace.hover.info in setOf(null, "all")) {
+                            listOf("max ${figure.y.label(box.max)}", "q3 ${figure.y.label(box.q3)}", "median ${figure.y.label(box.median)}", "q1 ${figure.y.label(box.q1)}", "min ${figure.y.label(box.min)}", "n = ${box.count}")
+                                .let { if (trace.name.isNotEmpty() && figure.traces.size > 1) listOf(trace.name) + it else it }
+                        } else hoverLines(figure, trace, index, x, box.median)
+                    }
                 }
             }
-            is HeatmapTrace -> if (best == null) {
+            is HeatmapTrace -> {
                 val x = g.dataX(at.x)
                 val y = g.dataY(at.y)
                 val c = (0 until trace.xEdges.size - 1).firstOrNull { x in min(trace.xEdges[it], trace.xEdges[it + 1])..max(trace.xEdges[it], trace.xEdges[it + 1]) }
@@ -889,13 +996,36 @@ private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: O
                     val cx = (trace.xEdges[c] + trace.xEdges[c + 1]) / 2
                     val cy = (trace.yEdges[r] + trace.yEdges[r + 1]) / 2
                     val z = trace.z[r][c]
-                    best = PlotHover(at, if (z.isNaN()) trace.color else trace.scale.at((z - trace.zMin) / (trace.zMax - trace.zMin).takeIf { it != 0.0 }.let { it ?: 1.0 }),
-                        listOf("x ${figure.x.label(cx)}", "y ${figure.y.label(cy)}", "z ${if (z.isNaN()) "–" else formatNumber(z, 0.0)}"))
+                    if (canImprove(index, 0f)) {
+                        addHit(index, at, if (z.isNaN()) trace.color else trace.scale.at((z - trace.zMin) / (trace.zMax - trace.zMin).takeIf { it != 0.0 }.let { it ?: 1.0 }),
+                            0f, cx, cy) {
+                            hoverLines(
+                                figure, trace, index, cx, cy, z, text = trace.hover.textAt(r * trace.z[r].size + c),
+                                pointIndex = r * trace.z[r].size + c,
+                            )
+                        }
+                    }
                 }
             }
             is PieTrace -> Unit
         }
     }
-    return best
+    if (hits.isEmpty()) return null
+    if (figure.hoverMode == PlotHoverMode.Closest) {
+        val hit = hits.minBy { it.distance }
+        return PlotHover(hit.at, hit.color, hit.lines)
+    }
+    val xMode = figure.hoverMode == PlotHoverMode.X || figure.hoverMode == PlotHoverMode.XUnified
+    val axis = if (xMode) figure.x else figure.y
+    val target = if (xMode) g.dataX(at.x) else g.dataY(at.y)
+    val selected = hits.sortedBy { it.traceIndex }
+    if (selected.isEmpty()) return null
+    val unified = figure.hoverMode == PlotHoverMode.XUnified || figure.hoverMode == PlotHoverMode.YUnified
+    val lines = if (unified) {
+        val axisValue = selected.first().let { if (xMode) it.x else it.y } ?: target
+        listOf(axis.label(axisValue)) + selected.flatMap { it.lines }
+    } else selected.flatMap { it.lines }
+    val anchor = selected.minBy { it.distance }
+    return PlotHover(anchor.at, anchor.color, lines)
 }
 

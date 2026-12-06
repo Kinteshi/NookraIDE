@@ -9,6 +9,7 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Base64
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -49,6 +50,20 @@ sealed class PlotTrace {
     abstract val showLegend: Boolean
     /** `visible: "legendonly"`: in the legend, switched off. */
     abstract val hidden: Boolean
+    var hover: PlotHoverConfig = PlotHoverConfig()
+}
+
+enum class PlotHoverMode { Closest, X, Y, XUnified, YUnified, Off }
+
+data class PlotHoverConfig(
+    val info: String? = null,
+    val templates: List<String?>? = null,
+    val text: List<String?>? = null,
+    val customData: List<List<String?>>? = null,
+) {
+    fun templateAt(index: Int): String? = templates?.getOrNull(index) ?: templates?.singleOrNull()
+    fun textAt(index: Int): String? = text?.getOrNull(index) ?: text?.singleOrNull()
+    fun customDataAt(index: Int): List<String?> = customData?.getOrNull(index) ?: customData?.singleOrNull().orEmpty()
 }
 
 class LineTrace(
@@ -145,6 +160,7 @@ class PlotFigure(
     private val layout: JsonObject = JsonObject(),
     private val categoryX: Boolean = false,
     val interaction: PlotInteractionConfig = PlotInteractionConfig(),
+    val hoverMode: PlotHoverMode = PlotHoverMode.Closest,
 ) {
     /**
      * Places bars and boxes among the traces not [hidden], as Plotly leaves legend-only traces out of stacks and
@@ -265,6 +281,96 @@ private val UNSUPPORTED_LAYOUT = listOf(
 private fun nonEmpty(element: JsonElement?): Boolean = element != null && !element.isJsonNull &&
     !(element.isJsonArray && element.asJsonArray.isEmpty)
 
+private fun hoverMode(layout: JsonObject): PlotHoverMode? {
+    val value = layout.get("hovermode") ?: return PlotHoverMode.Closest
+    if (value.isJsonNull) return PlotHoverMode.Closest
+    if (value.isJsonPrimitive && value.asJsonPrimitive.isBoolean) return if (value.asBoolean) PlotHoverMode.Closest else PlotHoverMode.Off
+    return when (value.asStringOrNull()?.lowercase()) {
+        "closest" -> PlotHoverMode.Closest
+        "x" -> PlotHoverMode.X
+        "y" -> PlotHoverMode.Y
+        "x unified" -> PlotHoverMode.XUnified
+        "y unified" -> PlotHoverMode.YUnified
+        else -> null
+    }
+}
+
+private fun hoverTemplates(element: JsonElement?): List<String?>? = when {
+    element == null || element.isJsonNull -> null
+    element.isJsonPrimitive && element.asJsonPrimitive.isString -> listOf(element.asString)
+    element.isJsonArray && element.asJsonArray.all { it.isJsonPrimitive && it.asJsonPrimitive.isString } ->
+        element.asJsonArray.map { it.asString }
+    else -> null
+}
+
+private fun validHoverInfo(info: String): Boolean =
+    info in setOf("all", "none", "skip") ||
+        info.split('+').all { it in setOf("x", "y", "z", "text", "name", "label", "value", "percent") }
+
+private fun validHoverNumberFormat(spec: String): Boolean =
+    Regex("""^\$?,?(?:\.\d{1,2})?[fFeEgG%sS]?$""").matches(spec) &&
+        !(spec.contains(',') && spec.lastOrNull()?.lowercaseChar() !in setOf(null, 'f', '%'))
+
+private fun validHoverDateFormat(spec: String): Boolean {
+    val supported = setOf('%', 'Y', 'y', 'm', 'd', 'H', 'I', 'M', 'S', 'f', 'L', 'b', 'B', 'a', 'A', 'j', 'w', 'p')
+    var index = 0
+    while (index < spec.length) {
+        if (spec[index] == '%') {
+            if (spec.getOrNull(index + 1) !in supported) return false
+            index += 2
+        } else index++
+    }
+    return true
+}
+
+private fun validHoverToken(token: String): Boolean {
+    val split = token.indexOfFirst { it == ':' || it == '|' }
+    val field = if (split < 0) token else token.substring(0, split)
+    val format = if (split < 0) null else token.substring(split + 1)
+    if (!Regex("""[a-zA-Z][a-zA-Z0-9.]*(?:\[\d+])?""").matches(field)) return false
+    return when (token.getOrNull(split)) {
+        null -> true
+        ':' -> field in setOf("x", "y", "z", "value", "percent") && format?.let(::validHoverNumberFormat) == true
+        '|' -> field in setOf("x", "y") && format?.let(::validHoverDateFormat) == true
+        else -> false
+    }
+}
+
+private fun validHoverTemplate(template: String): Boolean {
+    val tokens = Regex("""%\{([^{}]*)}""").findAll(template).toList()
+    if (template.contains("%{") && tokens.isEmpty()) return false
+    val openingExtras = Regex("""(?i)<extra>""").findAll(template).count()
+    val closingExtras = Regex("""(?i)</extra>""").findAll(template).count()
+    val extraMentions = Regex("""(?i)</?extra""").findAll(template).count()
+    return openingExtras <= 1 && openingExtras == closingExtras && extraMentions == openingExtras + closingExtras &&
+        tokens.all { validHoverToken(it.groupValues[1]) }
+}
+
+private fun hoverTemplateFields(template: String): List<String> =
+    Regex("""%\{([^{}]*)}""").findAll(template).map { match ->
+        match.groupValues[1].substringBefore(':').substringBefore('|')
+    }.toList()
+
+private fun hoverTextValues(element: JsonElement?): List<String?>? {
+    if (element == null || element.isJsonNull) return null
+    val values = Values.of(element)
+    return List(values.size) { values.string(it) }
+}
+
+private fun hoverCustomData(element: JsonElement?): List<List<String?>>? {
+    if (element == null || element.isJsonNull) return null
+    val values = Values.of(element)
+    val (rows, columns) = values.shape ?: (values.size to 1)
+    return List(rows) { row -> List(columns) { column -> values.string(row * columns + column) } }
+}
+
+private fun hoverConfig(trace: JsonObject): PlotHoverConfig = PlotHoverConfig(
+    info = trace.str("hoverinfo"),
+    templates = hoverTemplates(trace.get("hovertemplate")),
+    text = hoverTextValues(trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull) ?: trace.get("text")),
+    customData = hoverCustomData(trace.get("customdata")),
+)
+
 /**
  * Returns a user-readable reason when native rendering would ignore a meaningful layout/configuration feature.
  * This is intentionally a targeted capability check, not a blanket rejection of unknown Plotly attributes.
@@ -273,6 +379,8 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     val data = figure.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
         ?: return "The figure has no Plotly data array."
     val layout = figure.obj("layout") ?: JsonObject()
+    val hoverMode = hoverMode(layout) ?: return "This hover mode is not supported."
+    if (nonEmpty(layout.get("hoverlabel"))) return "Custom hover-label styling is not supported."
     if (figure.get("frames")?.let { it.isJsonArray && it.asJsonArray.size() > 0 } == true) return "Animation frames are not supported."
     UNSUPPORTED_LAYOUT.firstOrNull { nonEmpty(layout.get(it)) }?.let { return "Layout '$it' is not supported." }
     if (layout.keySet().any { Regex("""[xy]axis\d+""").matches(it) }) return "Multiple axes are not supported."
@@ -293,10 +401,66 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     val types = traces.map { it.str("type") ?: "scatter" }
     types.firstOrNull { it !in NATIVE_TYPES }?.let { return "Trace type '$it' is not supported." }
     if ("pie" in types && traces.size != 1) return "Pie charts cannot be combined with other traces."
+    if ("pie" in types && hoverMode !in setOf(PlotHoverMode.Closest, PlotHoverMode.Off)) return "Shared hover modes are not supported for pie charts."
+    if (hoverMode != PlotHoverMode.Closest && hoverMode != PlotHoverMode.Off && types.any { it == "box" || it == "heatmap" }) {
+        return "Shared hover modes are not supported for box or heatmap traces."
+    }
     val barOrientations = mutableSetOf<String>()
     for ((trace, type) in traces.zip(types)) {
         if ((trace.str("xaxis") ?: "x") != "x" || (trace.str("yaxis") ?: "y") != "y") return "Additional trace axes are not supported."
         if (listOf("error_x", "error_y").any { trace.obj(it)?.let { e -> e.get("visible")?.asBooleanOrNull() != false && (e.has("array") || e.has("value")) } == true }) return "Error bars are not supported."
+        if (nonEmpty(trace.get("hoverlabel"))) return "Custom hover-label styling is not supported."
+        val hoverInfoElement = trace.get("hoverinfo")
+        if (hoverInfoElement != null && !hoverInfoElement.isJsonNull &&
+            (!hoverInfoElement.isJsonPrimitive || !hoverInfoElement.asJsonPrimitive.isString)
+        ) return "This hover-info value is not supported."
+        val hoverInfo = trace.str("hoverinfo")
+        hoverInfo?.takeUnless(::validHoverInfo)?.let { return "Hover info '$it' is not supported." }
+        val hoverInfoFields = when (type) {
+            "scatter", "scattergl", "histogram", "box", "bar" -> setOf("x", "y", "text", "name")
+            "heatmap" -> setOf("x", "y", "z", "text", "name")
+            "pie" -> setOf("label", "value", "percent", "text", "name")
+            else -> emptySet()
+        }
+        hoverInfo?.takeUnless { it in setOf("all", "none", "skip") }?.split('+')
+            ?.firstOrNull { it !in hoverInfoFields }
+            ?.let { return "Hover info '$it' is not supported for '$type' traces." }
+        val templates = hoverTemplates(trace.get("hovertemplate"))
+        if (trace.has("hovertemplate") && templates == null) return "This hover-template value is not supported."
+        if (templates?.any { it != null && !validHoverTemplate(it) } == true) return "This hover-template syntax is not supported."
+        if (type in setOf("histogram", "box") && (templates?.size ?: 0) > 1) return "Per-point hover templates cannot be mapped to aggregated '$type' traces."
+        val referencedFields = templates.orEmpty().filterNotNull().flatMap(::hoverTemplateFields).toSet()
+        val templateFields = when (type) {
+            "scatter", "scattergl" -> setOf("x", "y", "text", "hovertext", "name", "fullData.name", "customdata")
+            "bar" -> setOf("x", "y", "text", "hovertext", "name", "fullData.name", "customdata")
+            "histogram" -> setOf("x", "y", "name", "fullData.name")
+            "box" -> setOf("x", "y", "name", "fullData.name")
+            "heatmap" -> setOf("x", "y", "z", "text", "hovertext", "name", "fullData.name", "customdata")
+            "pie" -> setOf("label", "value", "percent", "text", "hovertext", "name", "fullData.name", "customdata")
+            else -> emptySet()
+        }
+        referencedFields.firstOrNull { field ->
+            val baseField = if (field.startsWith("customdata[")) "customdata" else field
+            baseField !in templateFields
+        }?.let { return "Hover-template field '$it' is not supported for '$type' traces." }
+        val hasHoverText = listOf("hovertext", "text").any { key -> trace.get(key)?.isJsonNull == false }
+        val hasCustomData = trace.get("customdata")?.isJsonNull == false
+        if (hoverInfo?.split('+')?.contains("text") == true && !hasHoverText) {
+            return "Hover info text is missing from '$type' trace data."
+        }
+        if (referencedFields.any { it == "text" || it == "hovertext" } && !hasHoverText) {
+            return "Hover-template text is missing from '$type' trace data."
+        }
+        if (referencedFields.any { it == "customdata" || it.startsWith("customdata[") } && !hasCustomData) {
+            return "Hover-template custom data is missing from '$type' trace data."
+        }
+        if (trace.has("customdata") && type !in setOf("scatter", "scattergl", "bar", "heatmap", "pie")) {
+            return "Custom hover data is not supported for '$type' traces."
+        }
+        val customDataElement = trace.get("customdata")
+        if (customDataElement != null && !customDataElement.isJsonNull && !customDataElement.isJsonArray &&
+            !(customDataElement.isJsonObject && customDataElement.asJsonObject.has("dtype") && customDataElement.asJsonObject.has("bdata"))
+        ) return "Custom hover data must be an array."
         if (trace.has("texttemplate") && trace.str("texttemplate").orEmpty().isNotEmpty()) return "Text labels are not supported yet."
         when (type) {
             "scatter", "scattergl" -> {
@@ -316,12 +480,14 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
                 if (trace.has("x") == trace.has("y")) return "This histogram input is not supported."
                 if (listOf("histfunc", "histnorm").any { trace.str(it).orEmpty() !in setOf("", "count") }) return "This histogram aggregation is not supported."
                 if (trace.obj("cumulative")?.get("enabled")?.asBooleanOrNull() == true) return "Cumulative histograms are not supported."
+                if (trace.has("hovertext") || trace.has("text") || trace.has("customdata")) return "Per-sample histogram hover data cannot be mapped to aggregated bins."
                 barOrientations += if (trace.has("y")) "h" else "v"
             }
             "box" -> {
                 if ((trace.str("orientation") ?: "v") != "v" || !trace.has("y")) return "Only vertical box plots are supported."
                 if (trace.has("q1") || trace.get("notched")?.asBooleanOrNull() == true) return "Precomputed or notched box plots are not supported."
                 if (trace.str("boxpoints") in setOf("all", "suspectedoutliers")) return "Individual box-plot points are not supported."
+                if (trace.has("hovertext") || trace.has("text")) return "Per-sample box-plot hover text is not supported."
             }
             "heatmap" -> if (!trace.has("z") || trace.has("text")) return "Heatmap text labels are not supported yet."
             "pie" -> if (!trace.has("values")) return "Pie traces need values."
@@ -368,13 +534,27 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val values = sums.values.toDoubleArray()
         val explicit = trace.obj("marker")?.get("colors")?.let(Values::of)
         val colors = IntArray(labels.size) { i -> explicit?.string(firstRow.getValue(labels[i]))?.let(::parsePlotColor) ?: colorway[i % colorway.size] }
+        val sourceHover = hoverConfig(trace)
+        fun perSliceText(items: List<String?>?): List<String?>? = items?.let { source ->
+            if (source.size <= 1) source else labels.map { label -> source.getOrNull(firstRow.getValue(label)) }
+        }
         return PlotFigure(
             title,
             PlotAxis(PlotAxisType.Linear, null, emptyList(), null, false),
             PlotAxis(PlotAxisType.Linear, null, emptyList(), null, false),
-            listOf(PieTrace(plainPlotText(trace.str("name").orEmpty()), true, trace.str("visible") == "legendonly", labels, values, colors, (trace.get("hole")?.asDoubleOrNull() ?: 0.0).toFloat())),
+            listOf(PieTrace(plainPlotText(trace.str("name").orEmpty()), true, trace.str("visible") == "legendonly", labels, values, colors, (trace.get("hole")?.asDoubleOrNull() ?: 0.0).toFloat())
+                .also {
+                    it.hover = sourceHover.copy(
+                        templates = perSliceText(sourceHover.templates),
+                        text = perSliceText(sourceHover.text),
+                        customData = sourceHover.customData?.let { source ->
+                            if (source.size <= 1) source else labels.map { label -> source.getOrNull(firstRow.getValue(label)).orEmpty() }
+                        },
+                    )
+                }),
             showLegendSetting ?: true,
             layout.get("height")?.asDoubleOrNull()?.toInt(),
+            hoverMode = hoverMode(layout) ?: PlotHoverMode.Closest,
         )
     }
 
@@ -422,7 +602,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val scale = (marker?.get("colorscale")?.let(::colorScaleOf)
             ?: marker?.str("coloraxis")?.let { layout.obj(it)?.get("colorscale")?.let(::colorScaleOf) }) ?: sequential
         val pointColors = marker?.get("color")?.takeIf { !it.isJsonPrimitive }?.let { pointColors(Values.of(it), scale) }
-        val hoverText = (trace.get("hovertext") ?: trace.get("text"))?.takeIf { !it.isJsonPrimitive }?.let(Values::of)
+        val hoverText = (trace.get("hovertext")?.takeUnless(JsonElement::isJsonNull) ?: trace.get("text"))?.let(Values::of)
             ?.let { v -> List(v.size) { v.string(it) } }
         when (type) {
             "scatter", "scattergl" -> {
@@ -446,7 +626,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                     fill = fill,
                     fillColor = trace.str("fillcolor")?.let(::parsePlotColor) ?: withAlpha(base, 0.5f),
                     hoverText = hoverText,
-                )
+                ).also { it.hover = hoverConfig(trace) }
             }
             "bar" -> {
                 val horizontal = trace.str("orientation") == "h"
@@ -455,6 +635,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 val value = if (horizontal) xs(trace, count) else ys(trace, count)
                 val n = min(position.size, value.size)
                 read += BarTrace(name, base, legend, hidden, horizontal, position.copyOf(n), value.copyOf(n), pointColors, hoverText)
+                    .also { it.hover = hoverConfig(trace) }
             }
             "histogram" -> {
                 val horizontal = trace.has("y")
@@ -462,13 +643,14 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 val raw = if (horizontal) ys(trace, 0) else xs(trace, 0)
                 val (positions, counts, width) = histogram(raw, axisType, trace)
                 read += BarTrace(name, base, legend, hidden, horizontal, positions, counts, null, null, binWidth = width)
+                    .also { it.hover = hoverConfig(trace) }
             }
             "box" -> {
                 val y = ys(trace, 0)
                 val x = if (trace.has("x")) xs(trace, y.size) else DoubleArray(y.size) { xCategories.indexOf(boxName(trace, index)).toDouble() }
                 val groups = (0 until min(x.size, y.size)).filter { !y[it].isNaN() && !x[it].isNaN() }.groupBy { x[it] }
                 val boxes = groups.map { (position, rows) -> boxStats(position, DoubleArray(rows.size) { y[rows[it]] }) }
-                read += BoxTrace(name, base, legend, hidden, boxes)
+                read += BoxTrace(name, base, legend, hidden, boxes).also { it.hover = hoverConfig(trace) }
             }
             "heatmap" -> {
                 val zValues = Values.of(trace.get("z"))
@@ -487,7 +669,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                     edges(if (trace.has("x")) xs(trace, columns) else DoubleArray(columns) { it.toDouble() }, columns),
                     edges(if (trace.has("y")) ys(trace, rows) else DoubleArray(rows) { it.toDouble() }, rows),
                     z, heatScale, zMin, zMax,
-                )
+                ).also { it.hover = hoverConfig(trace) }
             }
         }
     }
@@ -525,6 +707,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             },
             scrollZoom = figure.obj("config")?.get("scrollZoom")?.asBooleanOrNull() == true,
         ),
+        hoverMode = hoverMode(layout) ?: PlotHoverMode.Closest,
     ).also { plot -> plot.arrange(plot.traces.indices.filter { plot.traces[it].hidden }.toSet()) }
 }
 
@@ -1060,6 +1243,123 @@ fun formatNumber(value: Double, step: Double): String {
     }
     if (step == 0.0 && magnitude != 0.0 && magnitude < 1e-4) return String.format(java.util.Locale.US, "%.3g", value)
     return trimDecimals(value, if (step > 0) decimalsFor(ref) else 4)
+}
+
+internal data class PlotHoverValue(val label: String, val number: Double? = null, val axisType: PlotAxisType? = null)
+
+/** Formats the bounded hover-template subset accepted by [plotlyNativeSupportReason]. */
+internal fun formatPlotlyHoverTemplate(
+    template: String,
+    fields: Map<String, PlotHoverValue>,
+    customData: List<String?>,
+): List<String>? {
+    val extra = Regex("""(?is)<extra>(.*?)</extra>""").find(template)
+    val body = template.replace(Regex("""(?is)<extra>.*?</extra>"""), "")
+    fun format(source: String): String? {
+        val token = Regex("""%\{([a-zA-Z][a-zA-Z0-9.]*(?:\[\d+])?)(?::([^{}]*)|\|([^{}]*))?}""")
+        val output = StringBuilder()
+        var cursor = 0
+        for (match in token.findAll(source)) {
+            output.append(source, cursor, match.range.first)
+            val field = match.groupValues[1]
+            val numberSpec = match.groupValues[2].takeIf { it.isNotEmpty() }
+            val dateSpec = match.groupValues[3].takeIf { it.isNotEmpty() }
+            val customIndex = Regex("""customdata\[(\d+)]""").matchEntire(field)?.groupValues?.get(1)?.toIntOrNull()
+            val value = if (field == "customdata") {
+                PlotHoverValue(customData.firstOrNull().orEmpty())
+            } else if (customIndex != null) {
+                PlotHoverValue(customData.getOrNull(customIndex).orEmpty())
+            } else fields[field]
+            if (value == null) {
+                cursor = match.range.last + 1
+                continue
+            }
+            val rendered = when {
+                numberSpec == null && dateSpec == null -> value.label
+                dateSpec != null && value.axisType == PlotAxisType.Date && value.number != null -> formatPlotlyHoverDate(value.number, dateSpec)
+                dateSpec != null -> value.label
+                value.axisType == PlotAxisType.Category -> value.label
+                numberSpec != null && value.number != null -> formatPlotlyHoverNumber(value.number, numberSpec)
+                else -> null
+            } ?: ""
+            output.append(rendered)
+            cursor = match.range.last + 1
+        }
+        output.append(source, cursor, source.length)
+        return output.toString()
+    }
+
+    val renderedBody = format(body) ?: return null
+    val renderedExtra = extra?.groupValues?.get(1)?.let(::format) ?: if (extra == null) null else return null
+    val rendered = buildList {
+        add(renderedBody)
+        if (!renderedExtra.isNullOrBlank()) add(renderedExtra)
+    }.joinToString("\n")
+    return plainPlotText(rendered).split('\n').map(String::trim).filter(String::isNotEmpty)
+}
+
+private fun formatPlotlyHoverNumber(value: Double, spec: String): String? {
+    val match = Regex("""^\$?(,?)(?:\.(\d{1,2}))?([fFeEgG%sS]?)$""").matchEntire(spec) ?: return null
+    val currency = spec.startsWith("$")
+    val grouped = match.groupValues[1] == ","
+    val precision = match.groupValues[2].toIntOrNull()
+    val type = match.groupValues[3].ifEmpty { "g" }
+    if (!value.isFinite()) return value.toString()
+    if (type == "s" || type == "S") {
+        val suffixes = listOf(-24 to "y", -21 to "z", -18 to "a", -15 to "f", -12 to "p", -9 to "n", -6 to "µ", -3 to "m", 0 to "", 3 to "k", 6 to "M", 9 to "G", 12 to "T", 15 to "P", 18 to "E", 21 to "Z", 24 to "Y")
+        val exponent = if (value == 0.0) 0 else (floor(log10(abs(value)) / 3).toInt() * 3).coerceIn(-24, 24)
+        val scaled = value / 10.0.pow(exponent)
+        return trimDecimals(scaled, precision ?: 3) + suffixes.first { it.first == exponent }.second
+    }
+    val number = if (type == "%") value * 100 else value
+    val decimals = precision ?: when (type.firstOrNull()?.lowercaseChar()) {
+        'f' -> if (currency) 2 else 6
+        '%' -> 2
+        else -> 6
+    }
+    val formatType = when (type) {
+        "f", "F", "%" -> "f"
+        "e", "E" -> "e"
+        "g", "G" -> "g"
+        else -> return null
+    }
+    val grouping = if (grouped && formatType == "f") "," else ""
+    val formatted = String.format(Locale.US, "%$grouping.${decimals}$formatType", number)
+    val withSuffix = if (type == "%") "$formatted%" else formatted
+    return if (currency) {
+        if (withSuffix.startsWith("-")) "-\$${withSuffix.drop(1)}" else "\$$withSuffix"
+    } else withSuffix
+}
+
+private fun formatPlotlyHoverDate(value: Double, spec: String): String? {
+    val directives = mapOf(
+        'Y' to "uuuu", 'y' to "yy", 'm' to "MM", 'd' to "dd", 'H' to "HH", 'I' to "hh",
+        'M' to "mm", 'S' to "ss", 'f' to "SSSSSS", 'L' to "SSS", 'b' to "MMM",
+        'B' to "MMMM", 'a' to "EEE", 'A' to "EEEE", 'j' to "DDD", 'p' to "a",
+    )
+    val pattern = StringBuilder()
+    var i = 0
+    while (i < spec.length) {
+        val c = spec[i++]
+        if (c != '%') {
+            if (c.isLetter() || c == '\'') pattern.append('\'').append(c).append('\'') else pattern.append(c)
+            continue
+        }
+        if (i >= spec.length) return null
+        val directive = spec[i++]
+        when (directive) {
+            '%' -> pattern.append("'").append('%').append("'")
+            'w' -> pattern.append("'").append('\u0001').append("'")
+            else -> pattern.append(directives[directive] ?: return null)
+        }
+    }
+    val seconds = floor(value / 1000.0).toLong()
+    val nanos = (((value - seconds * 1000.0) * 1_000_000.0).toLong()).coerceIn(0L, 999_999_999L).toInt()
+    return runCatching {
+        val date = LocalDateTime.ofEpochSecond(seconds, nanos, ZoneOffset.UTC)
+        DateTimeFormatter.ofPattern(pattern.toString(), Locale.US).format(date)
+            .replace("\u0001", (date.dayOfWeek.value % 7).toString())
+    }.getOrNull()
 }
 
 private fun decimalsFor(step: Double): Int = if (step >= 1) 0 else min(10, ceil(-log10(step) - 1e-9).toInt())
