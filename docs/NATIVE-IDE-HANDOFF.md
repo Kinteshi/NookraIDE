@@ -29,9 +29,11 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   policy; unsupported label semantics retain plotly.js with an explanation. **Batch 102** implements G52 scientific
   fidelity: explicit axis ticks and units, linear equal-aspect geometry, shared colour normalization, per-point
   scatter marker sizing/symbols/opacity, and scatter error bars, with explicit fallback for unsupported combinations.
-  The tablet UI was not checked for batches 100–102, and current local changes have no matching CI run.
-  **Next: G51** selection/box-lasso interactions. Selection, native widget callbacks and eventual library extraction
-  remain separate scopes.
+  **Batch 103** implements G51: expanded scatter click/box/lasso selection with source trace/point identities,
+  add/remove/clear behavior, and selected-point styling; widget callbacks remain out of scope. The tablet UI was not
+  checked for batches 100–103, and current local changes have no matching CI run. **Next: choose a scoped G53/G55
+  follow-up or assess G54** after these interaction and state contracts. Widget callbacks and eventual library
+  extraction remain separate scopes.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was

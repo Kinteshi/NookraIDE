@@ -100,6 +100,7 @@ class LineTrace(
     override val color: Int,
     override val showLegend: Boolean,
     override val hidden: Boolean,
+    val sourceIndex: Int = 0,
     val xs: DoubleArray,
     val ys: DoubleArray,
     val lines: Boolean,
@@ -310,7 +311,7 @@ class PlotFigure(
     }
 }
 
-enum class PlotInteractionMode { Scroll, Pan, BoxZoom }
+enum class PlotInteractionMode { Scroll, Pan, BoxZoom, BoxSelect, LassoSelect }
 
 data class PlotInteractionConfig(
     val interactive: Boolean = true,
@@ -1302,7 +1303,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 }
                 val (markerSize, markerSizes) = readMarkerSizes(marker, n)
                 read += LineTrace(
-                    name, base, legend, hidden, x.copyOf(n), y.copyOf(n),
+                    name, base, legend, hidden, sourceIndex = index, xs = x.copyOf(n), ys = y.copyOf(n),
                     lines = "lines" in mode, markers = "markers" in mode,
                     lineWidth = (line?.get("width")?.asDoubleOrNull() ?: 2.0).toFloat(),
                     dashed = line?.str("dash").let { it != null && it != "solid" },

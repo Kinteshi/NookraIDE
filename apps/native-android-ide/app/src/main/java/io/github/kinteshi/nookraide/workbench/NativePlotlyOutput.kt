@@ -60,6 +60,7 @@ import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
@@ -92,16 +93,22 @@ import kotlin.math.roundToInt
 /** The part of the data the chart shows; null fields follow autorange. */
 internal data class PlotView(val x: ClosedFloatingPointRange<Double>, val y: ClosedFloatingPointRange<Double>)
 
+internal data class PlotPointIdentity(val traceKey: String, val pointIndex: Int)
+
+internal data class PlotSelectionPoint(val identity: PlotPointIdentity, val position: Offset)
+
 /** Shared by the inline chart and its expanded viewer for one notebook output. */
 internal class PlotlyInteractionState {
     var view by mutableStateOf<PlotView?>(null)
     var hidden by mutableStateOf<Set<Int>>(emptySet())
+    var selectedPoints by mutableStateOf<Set<PlotPointIdentity>>(emptySet())
     var mode by mutableStateOf(PlotInteractionMode.Scroll)
     var interactive by mutableStateOf(true)
         private set
     private var revision: String? = null
     private var previousFigure: JsonObject? = null
     private var previousTraceKeys: List<String> = emptyList()
+    private var currentTraceKeys: List<String> = emptyList()
 
     fun updateFigure(raw: JsonObject, figure: PlotFigure) {
         if (previousFigure === raw) return
@@ -111,6 +118,7 @@ internal class PlotlyInteractionState {
         if (previousFigure == null || nextRevision == null || nextRevision != revision) {
             view = null
             hidden = figure.traces.indices.filter { figure.traces[it].hidden }.toSet()
+            selectedPoints = emptySet()
             mode = figure.interaction.initialMode
         } else {
             val hiddenKeys = previousTraceKeys.filterIndexed { index, _ -> index in hidden }.toSet()
@@ -118,12 +126,37 @@ internal class PlotlyInteractionState {
                 keys.getOrNull(index) in hiddenKeys ||
                     (keys.getOrNull(index) !in previousTraceKeys && figure.traces[index].hidden)
             }.toSet()
+            val pointCounts = figure.traces.filterIsInstance<LineTrace>()
+                .associate { keys.getOrNull(it.sourceIndex) to it.xs.size }
+            selectedPoints = selectedPoints.filter { point ->
+                pointCounts[point.traceKey]?.let { point.pointIndex in 0 until it } == true
+            }.toSet()
         }
         interactive = figure.interaction.interactive
+        if (mode in setOf(PlotInteractionMode.BoxSelect, PlotInteractionMode.LassoSelect) &&
+            figure.traces.none { it is LineTrace && it.markers }
+        ) mode = figure.interaction.initialMode
         revision = nextRevision
         previousFigure = raw
         previousTraceKeys = keys
+        currentTraceKeys = keys
     }
+
+    fun applySelection(points: Set<PlotPointIdentity>, add: Boolean = false, toggle: Boolean = false) {
+        selectedPoints = when {
+            add -> selectedPoints + points
+            toggle -> points.fold(selectedPoints) { selected, point ->
+                if (point in selected) selected - point else selected + point
+            }
+            else -> points
+        }
+    }
+
+    fun clearSelection() {
+        selectedPoints = emptySet()
+    }
+
+    fun traceKey(sourceIndex: Int): String? = currentTraceKeys.getOrNull(sourceIndex)
 
     fun resetView() {
         view = null
@@ -182,6 +215,49 @@ private data class PlotHoverHit(
     val y: Double?,
     val lines: List<String>,
 )
+
+private data class PlotSelectionGesture(val mode: PlotInteractionMode, val points: List<Offset>)
+
+private const val MAX_LASSO_VERTICES = 512
+
+internal fun pointsInRectangle(points: List<PlotSelectionPoint>, rectangle: Rect): Set<PlotPointIdentity> =
+    points.asSequence().filter { rectangle.contains(it.position) }.map { it.identity }.toSet()
+
+internal fun pointsInLasso(points: List<PlotSelectionPoint>, polygon: List<Offset>): Set<PlotPointIdentity> {
+    if (polygon.size < 3) return emptySet()
+    fun onSegment(point: Offset, start: Offset, end: Offset): Boolean {
+        val dx = end.x - start.x
+        val dy = end.y - start.y
+        val lengthSquared = dx * dx + dy * dy
+        if (lengthSquared == 0f) return hypot(point.x - start.x, point.y - start.y) <= 3f
+        val t = (((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared).coerceIn(0f, 1f)
+        val nearest = Offset(start.x + t * dx, start.y + t * dy)
+        return hypot(point.x - nearest.x, point.y - nearest.y) <= 3f
+    }
+    fun contains(point: Offset): Boolean {
+        var inside = false
+        for (index in polygon.indices) {
+            val start = polygon[index]
+            val end = polygon[(index + 1) % polygon.size]
+            if (onSegment(point, start, end)) return true
+            if ((start.y > point.y) != (end.y > point.y) &&
+                point.x < (end.x - start.x) * (point.y - start.y) / (end.y - start.y) + start.x
+            ) inside = !inside
+        }
+        return inside
+    }
+    return points.asSequence().filter { contains(it.position) }.map { it.identity }.toSet()
+}
+
+internal fun closestSelectionPoint(
+    points: List<PlotSelectionPoint>,
+    position: Offset,
+    radius: Float,
+): PlotPointIdentity? = points.asSequence()
+    .map { it to hypot(it.position.x - position.x, it.position.y - position.y) }
+    .filter { (_, distance) -> distance <= radius }
+    .minByOrNull { (_, distance) -> distance }
+    ?.first?.identity
 
 /** Where the plot area sat at the last draw, for gestures to map pixels back to data. */
 private class PlotGeometry {
@@ -311,6 +387,25 @@ internal fun PlotlyChart(
         )
     }
 
+    fun selectablePoints(): List<PlotSelectionPoint> = buildList {
+        figure.traces.forEachIndexed { index, trace ->
+            if (index in hidden || trace !is LineTrace || !trace.markers) return@forEachIndexed
+            val key = state.traceKey(trace.sourceIndex) ?: return@forEachIndexed
+            trace.xs.indices.forEach { pointIndex ->
+                val x = trace.xs[pointIndex]
+                val y = trace.ys[pointIndex]
+                if (!x.isFinite() || !y.isFinite()) return@forEach
+                val position = Offset(geometry.px(x), geometry.py(y))
+                if (geometry.area.contains(position)) {
+                    add(PlotSelectionPoint(PlotPointIdentity(key, pointIndex), position))
+                }
+            }
+        }
+    }
+
+    val selectionSupported = figure.interaction.interactive &&
+        figure.traces.any { it is LineTrace && it.markers }
+    val selectionMode = state.mode == PlotInteractionMode.BoxSelect || state.mode == PlotInteractionMode.LassoSelect
     val zoomArea = remember { Any() }
     DisposableEffect(zoomArea) { onDispose { OwnZoomAreas.areas.remove(zoomArea) } }
     Column(modifier.fillMaxWidth().semantics { contentDescription = description }) {
@@ -319,13 +414,25 @@ internal fun PlotlyChart(
             Modifier.fillMaxWidth().then(if (height == null) Modifier.weight(1f) else Modifier.height((height - 60).coerceAtLeast(160).dp))
                 .onGloballyPositioned { if (pie == null) OwnZoomAreas.areas[zoomArea] = it.boundsInWindow() },
         ) {
-            var selection by remember { mutableStateOf<Pair<Offset, Offset>?>(null) }
+            var selectionGesture by remember { mutableStateOf<PlotSelectionGesture?>(null) }
             Canvas(
                 Modifier.fillMaxSize()
-                    .pointerInput(figure, hidden, state.interactive) {
+                    .pointerInput(figure, hidden, state.interactive, state.mode, expandedViewer) {
                         val reach = 24.dp.toPx()
                         detectTapGestures(
-                            onTap = { at -> if (state.interactive) hover = hitTest(figure, hidden, geometry, at, reach) },
+                            onTap = { at ->
+                                if (state.interactive) {
+                                    if (expandedViewer && selectionSupported && selectionMode) {
+                                        val point = closestSelectionPoint(selectablePoints(), at, reach)
+                                        if (point in state.selectedPoints) {
+                                            state.applySelection(setOfNotNull(point), toggle = true)
+                                        } else {
+                                            state.applySelection(point?.let(::setOf).orEmpty())
+                                        }
+                                    }
+                                    hover = hitTest(figure, hidden, geometry, at, reach)
+                                }
+                            },
                             onDoubleTap = { if (state.interactive) { state.resetView(); hover = null } },
                         )
                     }
@@ -362,14 +469,71 @@ internal fun PlotlyChart(
                         val mode = if (expandedViewer) state.mode else PlotInteractionMode.Scroll
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            if (selectionSupported && mode in setOf(PlotInteractionMode.BoxSelect, PlotInteractionMode.LassoSelect)) {
+                                val points = mutableListOf(down.position)
+                                var lastPosition = down.position
+                                var dragged = false
+                                var modifiersRead = false
+                                var add = false
+                                var toggle = false
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull() ?: continue
+                                    if (!modifiersRead) {
+                                        add = event.keyboardModifiers.isShiftPressed
+                                        toggle = event.keyboardModifiers.isCtrlPressed
+                                        modifiersRead = true
+                                    }
+                                    val position = change.position
+                                    if (hypot(position.x - down.position.x, position.y - down.position.y) > viewConfiguration.touchSlop) {
+                                        dragged = true
+                                        change.consume()
+                                    }
+                                    if (dragged) {
+                                        var previewChanged = false
+                                        if (mode == PlotInteractionMode.BoxSelect) {
+                                            if (points.size == 1) points += position else points[1] = position
+                                            previewChanged = true
+                                        } else if (hypot(position.x - lastPosition.x, position.y - lastPosition.y) >= 3f) {
+                                            if (points.size < MAX_LASSO_VERTICES) points += position
+                                            else points[points.lastIndex] = position
+                                            previewChanged = true
+                                        }
+                                        if (previewChanged) {
+                                            selectionGesture = PlotSelectionGesture(mode, points.toList())
+                                        }
+                                    }
+                                    lastPosition = position
+                                } while (event.changes.any { it.pressed })
+                                if (dragged) {
+                                    val candidates = selectablePoints()
+                                    val selected = if (mode == PlotInteractionMode.BoxSelect) {
+                                        val end = points.last()
+                                        pointsInRectangle(
+                                            candidates,
+                                            Rect(
+                                                min(down.position.x, end.x),
+                                                min(down.position.y, end.y),
+                                                max(down.position.x, end.x),
+                                                max(down.position.y, end.y),
+                                            ),
+                                        )
+                                    } else {
+                                        pointsInLasso(candidates, points)
+                                    }
+                                    state.applySelection(selected, add = add, toggle = toggle)
+                                }
+                                selectionGesture = null
+                                return@awaitEachGesture
+                            }
                             if (mode == PlotInteractionMode.BoxZoom) {
                                 var end = down.position
-                                selection = down.position to end
+                                selectionGesture = PlotSelectionGesture(mode, listOf(down.position, end))
                                 do {
                                     val event = awaitPointerEvent()
                                     val change = event.changes.firstOrNull() ?: continue
                                     end = change.position
-                                    selection = down.position to end
+                                    selectionGesture = PlotSelectionGesture(mode, listOf(down.position, end))
                                     change.consume()
                                 } while (event.changes.any { it.pressed })
                                 val rect = Rect(
@@ -389,7 +553,7 @@ internal fun PlotlyChart(
                                         if (figure.y.fixedRange) current.y else min(y1, y2)..max(y1, y2),
                                     )
                                 }
-                                selection = null
+                                selectionGesture = null
                             } else {
                                 do {
                                     val event = awaitPointerEvent()
@@ -417,15 +581,31 @@ internal fun PlotlyChart(
                     drawPie(pie, hidden, geometry, measurer, style, figure.textPolicy, colors.onSurface)
                 } else {
                     val shown = view ?: PlotView(auto.first, auto.second)
-                    drawCartesian(figure, hidden, shown, geometry, measurer, style, colors.outlineVariant, colors.onSurfaceVariant, colors.onSurface, heatBitmaps)
+                    drawCartesian(
+                        figure, hidden, shown, geometry, measurer, style,
+                        colors.outlineVariant, colors.onSurfaceVariant, colors.onSurface, heatBitmaps,
+                        state.selectedPoints, state::traceKey, colors.primary,
+                    )
                 }
                 hover?.let { drawTooltip(it, measurer, tooltipStyle, colors.surfaceContainerHigh, colors.outline) }
             }
-            selection?.let { (start, end) ->
-                val rectangle = Rect(min(start.x, end.x), min(start.y, end.y), max(start.x, end.x), max(start.y, end.y))
+            selectionGesture?.let { gesture ->
                 androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-                    drawRect(Color(0x334285F4), Offset(rectangle.left, rectangle.top), Size(rectangle.width, rectangle.height))
-                    drawRect(Color(0xFF4285F4), Offset(rectangle.left, rectangle.top), Size(rectangle.width, rectangle.height), style = Stroke(width = 1.dp.toPx()))
+                    if (gesture.mode == PlotInteractionMode.BoxSelect || gesture.mode == PlotInteractionMode.BoxZoom) {
+                        val start = gesture.points.first()
+                        val end = gesture.points.last()
+                        val rectangle = Rect(min(start.x, end.x), min(start.y, end.y), max(start.x, end.x), max(start.y, end.y))
+                        drawRect(Color(0x334285F4), Offset(rectangle.left, rectangle.top), Size(rectangle.width, rectangle.height))
+                        drawRect(Color(0xFF4285F4), Offset(rectangle.left, rectangle.top), Size(rectangle.width, rectangle.height), style = Stroke(width = 1.dp.toPx()))
+                    } else if (gesture.points.size > 1) {
+                        val path = Path().apply {
+                            moveTo(gesture.points.first().x, gesture.points.first().y)
+                            gesture.points.drop(1).forEach { lineTo(it.x, it.y) }
+                            close()
+                        }
+                        if (gesture.points.size > 2) drawPath(path, Color(0x334285F4))
+                        drawPath(path, Color(0xFF4285F4), style = Stroke(width = 1.dp.toPx()))
+                    }
                 }
             }
             if (view != null) {
@@ -466,11 +646,14 @@ internal fun PlotlyChart(
 @Composable
 internal fun PlotlyChartControls(state: PlotlyInteractionState, figure: PlotFigure, modifier: Modifier = Modifier) {
     if (!figure.interaction.interactive || figure.pie != null) return
+    val selectionSupported = figure.traces.any { it is LineTrace && it.markers }
     var expanded by remember { mutableStateOf(false) }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         when (state.mode) {
             PlotInteractionMode.Pan -> Text("Pan mode", style = MaterialTheme.typography.labelSmall)
             PlotInteractionMode.BoxZoom -> Text("Box zoom mode", style = MaterialTheme.typography.labelSmall)
+            PlotInteractionMode.BoxSelect -> Text("Box select mode", style = MaterialTheme.typography.labelSmall)
+            PlotInteractionMode.LassoSelect -> Text("Lasso select mode", style = MaterialTheme.typography.labelSmall)
             PlotInteractionMode.Scroll -> Unit
         }
         Box {
@@ -490,6 +673,26 @@ internal fun PlotlyChartControls(state: PlotlyInteractionState, figure: PlotFigu
                     text = { Text(if (state.mode == PlotInteractionMode.BoxZoom) "Box zoom (selected)" else "Box zoom") },
                     onClick = { expanded = false; state.mode = PlotInteractionMode.BoxZoom },
                 )
+                DropdownMenuItem(
+                    text = { Text(if (state.mode == PlotInteractionMode.Scroll) "Scroll mode (selected)" else "Scroll mode") },
+                    onClick = { expanded = false; state.mode = PlotInteractionMode.Scroll },
+                )
+                if (selectionSupported) {
+                    DropdownMenuItem(
+                        text = { Text(if (state.mode == PlotInteractionMode.BoxSelect) "Box select (selected)" else "Box select") },
+                        onClick = { expanded = false; state.mode = PlotInteractionMode.BoxSelect },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (state.mode == PlotInteractionMode.LassoSelect) "Lasso select (selected)" else "Lasso select") },
+                        onClick = { expanded = false; state.mode = PlotInteractionMode.LassoSelect },
+                    )
+                    if (state.selectedPoints.isNotEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("Clear selection") },
+                            onClick = { expanded = false; state.clearSelection() },
+                        )
+                    }
+                }
                 DropdownMenuItem(text = { Text("Autoscale") }, onClick = { expanded = false; state.autoscale(figure) })
                 DropdownMenuItem(text = { Text("Reset view") }, onClick = { expanded = false; state.resetView() })
             }
@@ -510,6 +713,9 @@ private fun DrawScope.drawCartesian(
     axisText: Color,
     labelText: Color,
     heatBitmaps: HashMap<Pair<Boolean, Boolean>, ImageBitmap>,
+    selectedPoints: Set<PlotPointIdentity>,
+    traceKey: (Int) -> String?,
+    selectionColor: Color,
 ) {
     val colorbar = figure.traces.filterIndexed { index, trace ->
         index !in hidden && trace is HeatmapTrace && trace.showScale
@@ -586,7 +792,14 @@ private fun DrawScope.drawCartesian(
                 }
                 is BoxTrace -> drawBoxes(trace, geometry)
                 is LineTrace -> {
-                    drawLineTrace(trace, previous, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText)
+                    val key = traceKey(trace.sourceIndex)
+                    val selectedIndices = key?.let { traceId ->
+                        selectedPoints.asSequence().filter { it.traceKey == traceId }.map { it.pointIndex }.toSet()
+                    }.orEmpty()
+                    drawLineTrace(
+                        trace, previous, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText,
+                        selectedIndices.takeIf { selectedPoints.isNotEmpty() }, selectedPoints.isNotEmpty(), selectionColor,
+                    )
                     previous = trace
                 }
                 is PieTrace -> Unit
@@ -781,6 +994,9 @@ private fun DrawScope.drawLineTrace(
     xAxis: PlotAxis,
     yAxis: PlotAxis,
     labelColor: Color,
+    selectedIndices: Set<Int>?,
+    dimUnselected: Boolean,
+    selectionColor: Color,
 ) {
     val n = trace.xs.size
     val color = Color(trace.color)
@@ -816,7 +1032,7 @@ private fun DrawScope.drawLineTrace(
         val colors = trace.pointColors
         val symbols = trace.markerSymbols
         val simpleMarkers = colors == null && symbols?.any { it != PlotMarkerSymbol.Circle } != true &&
-            trace.markerOpacities == null && trace.markerSizes == null
+            trace.markerOpacities == null && trace.markerSizes == null && !dimUnselected
         if (simpleMarkers) {
             val diameter = trace.markerSize.dp.toPx() * 0.75f
             val radius = diameter / 2
@@ -835,9 +1051,13 @@ private fun DrawScope.drawLineTrace(
                 val radius = diameter / 2f
                 if (p.x !in g.area.left - radius..g.area.right + radius || p.y !in g.area.top - radius..g.area.bottom + radius) continue
                 val pointColor = Color(colors?.getOrNull(i) ?: trace.color).let { markerColor ->
-                    markerColor.copy(alpha = markerColor.alpha * (trace.markerOpacities?.getOrNull(i) ?: 1f))
+                    val opacity = (trace.markerOpacities?.getOrNull(i) ?: 1f) * if (dimUnselected && i !in selectedIndices.orEmpty()) 0.22f else 1f
+                    markerColor.copy(alpha = markerColor.alpha * opacity)
                 }
                 drawMarker(symbols?.getOrNull(i) ?: symbols?.firstOrNull() ?: PlotMarkerSymbol.Circle, p, radius, pointColor)
+                if (selectedIndices?.contains(i) == true) {
+                    drawCircle(selectionColor, radius + 2.dp.toPx(), p, style = Stroke(width = 2.dp.toPx()))
+                }
             }
         }
     }

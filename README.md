@@ -76,7 +76,9 @@ numeric/date formatting. Native bar, heatmap, scatter and pie labels support com
 and readable mark contrast; dense labels are bounded and fitted to the chart. Figures needing unsupported chart,
 hover, label or scientific semantics are still shown with plotly.js in the notebook, with the reason shown beside the
 fallback. Native charts also honor explicit axis ticks and units, linear equal-aspect plots, shared colour ranges,
-scatter marker sizes/symbols/opacity and data-unit error bars when those settings are supported.
+scatter marker sizes/symbols/opacity and data-unit error bars when those settings are supported. Expanded scatter
+charts also offer click, box and lasso selection of source points. Selection is local to the chart, with Shift to add,
+Ctrl to toggle, and a clear-selection control.
 
 ## Updating
 

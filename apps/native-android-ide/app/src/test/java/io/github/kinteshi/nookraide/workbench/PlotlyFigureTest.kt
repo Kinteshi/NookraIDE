@@ -1,5 +1,6 @@
 package io.github.kinteshi.nookraide.workbench
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -144,6 +145,7 @@ class PlotlyFigureTest {
         state.updateFigure(first, firstFigure)
         state.hidden = setOf(1)
         state.view = PlotView(1.0..2.0, 3.0..4.0)
+        state.applySelection(setOf(PlotPointIdentity("b", 0)))
 
         val reordered = JsonParser.parseString(
             """{"data":[{"uid":"b","type":"scatter","name":"b","x":[3],"y":[4]},{"uid":"a","type":"scatter","name":"a","visible":"legendonly","x":[1],"y":[2]}],"layout":{"uirevision":"run-1"}}""",
@@ -151,11 +153,51 @@ class PlotlyFigureTest {
         state.updateFigure(reordered, plotlyFigure(reordered)!!)
         assertEquals(setOf(0), state.hidden)
         assertEquals(PlotView(1.0..2.0, 3.0..4.0), state.view)
+        assertEquals(setOf(PlotPointIdentity("b", 0)), state.selectedPoints)
+        assertEquals("b", state.traceKey((plotlyFigure(reordered)!!.traces.first() as LineTrace).sourceIndex))
 
         val newRevision = reordered.deepCopy().also { it.getAsJsonObject("layout").addProperty("uirevision", "run-2") }
         state.updateFigure(newRevision, plotlyFigure(newRevision)!!)
         assertEquals(setOf(1), state.hidden)
+        assertTrue(state.selectedPoints.isEmpty())
         assertNull(state.view)
+    }
+
+    @Test
+    fun selectsOriginalPointIdentitiesInsideBoxAndLassoRegions() {
+        val points = listOf(
+            PlotSelectionPoint(PlotPointIdentity("trace-a", 3), Offset(2f, 2f)),
+            PlotSelectionPoint(PlotPointIdentity("trace-a", 8), Offset(10f, 2f)),
+            PlotSelectionPoint(PlotPointIdentity("trace-b", 1), Offset(3f, 4f)),
+            PlotSelectionPoint(PlotPointIdentity("trace-b", 4), Offset(12f, 5f)),
+        )
+        assertEquals(
+            setOf(PlotPointIdentity("trace-a", 3), PlotPointIdentity("trace-a", 8)),
+            pointsInRectangle(points, Rect(0f, 0f, 11f, 3f)),
+        )
+        assertEquals(
+            setOf(PlotPointIdentity("trace-a", 3), PlotPointIdentity("trace-b", 1)),
+            pointsInLasso(points, listOf(Offset(0f, 0f), Offset(6f, 0f), Offset(3f, 7f))),
+        )
+        assertEquals(
+            PlotPointIdentity("trace-b", 1),
+            closestSelectionPoint(points, Offset(3f, 4f), 1f),
+        )
+        assertNull(closestSelectionPoint(points, Offset(30f, 30f), 1f))
+    }
+
+    @Test
+    fun selectionCanBeAddedToggledAndCleared() {
+        val first = PlotPointIdentity("trace", 2)
+        val second = PlotPointIdentity("trace", 5)
+        val state = PlotlyInteractionState()
+        state.applySelection(setOf(first))
+        state.applySelection(setOf(second), add = true)
+        assertEquals(setOf(first, second), state.selectedPoints)
+        state.applySelection(setOf(first), toggle = true)
+        assertEquals(setOf(second), state.selectedPoints)
+        state.clearSelection()
+        assertTrue(state.selectedPoints.isEmpty())
     }
 
     @Test
