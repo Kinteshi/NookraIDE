@@ -34,9 +34,9 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   checked for batches 100–103. G53 is delivered in parts: **batch 104** draws shapes (reference lines and regions)
   and annotations natively; **batch 105** draws secondary and free overlaying axes with per-axis ranges, grouping,
   gestures and hover; **batch 106** draws subplots and facets with matched axes, turned facet labels and legend
-  groups. Range slider/selector (107) follows; anything not yet drawn keeps plotly.js with a reason. The tablet UI
-  was not checked for 104–106, and current local changes have no matching CI run. **Next: finish G53 part 107**,
-  then a G55 follow-up or G54 assessment. Widget callbacks and eventual
+  groups; **batch 107** draws the x range slider and range-selector buttons, completing G53. Anything not yet drawn
+  keeps plotly.js with a reason. The tablet UI was not checked for 104–107, and current local changes have no
+  matching CI run. **Next: a tablet UI check of the G53 charts**, then a G55 follow-up or G54 assessment. Widget callbacks and eventual
   library extraction remain separate scopes.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.

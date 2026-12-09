@@ -3947,6 +3947,35 @@ supported list. A temporary check also drew plotly.py's `facet_col_wrap`, shared
 and histogram, box and date facets natively. No tablet UI check was done; current local changes have no matching CI
 run.
 
+## 107. Native Plotly range slider and selector (G53, part 4; 12-08; done locally)
+
+The native chart now draws `xaxis.rangeslider` and `xaxis.rangeselector`, as plotly.py's
+`update_xaxes(rangeslider_visible=True, rangeselector=...)` writes them, completing G53. The slider sits under the
+x tick labels (the x title moves below it), `thickness` of the plot high. It shows every trace over the data range
+and the axis range (or its own `range`, widened the same way), with the y axes at the plot's range (`rangemode`
+"match"), and shades what is outside the view. A horizontal drag moves the window, an edge handle resizes it, a
+drag outside draws a new window, and a tap centres it there; matched x axes follow. A vertical drag on the slider is
+left to the notebook so it still scrolls. As in plotly.js, y axes on a slider's x axis don't zoom unless the figure
+sets `fixedrange: false`.
+
+Selector buttons (`step` month/year/day/hour/minute/second/all, `stepmode` backward/todate, `count`, `label` or
+plotly's default label such as "1m") take a row above the chart rather than floating over the plot, and the button
+matching the view is highlighted. Steps count back from the end of the view in UTC as plotly.js does; "todate" starts
+at the next whole step (one year to date starts on 1 January), and "all" autoranges.
+
+A slider on another x axis or beside one, with the x axis on top, with y `rangemode` other than "match", or with
+other properties such as fonts, and a selector on a non-date or secondary axis, keep plotly.js with a reason.
+
+**Found on second pass:** a thick slider made the three-pass margin fit oscillate, so `thickness: 1` could leave a
+blank chart; the slider height is now solved from the plot height without it. An explicit slider `range` wasn't
+widened to the axis range and view as in plotly.js, so the first drag snapped the window (the widening now only
+grows, as plotly.js keeps it, so the slider can't rescale under a drag after a zoom-out); and month or year steps
+clamped to the end of a shorter month (31 May less a month gave 30 April) where JavaScript dates roll over (1 May).
+**Tests:** 505 app tests (503 passed, 2 skipped), `assembleDebug` and `git diff --check` passed; no daemon code
+changed. Focused `PlotlyFigureTest` cases cover a px range slider/selector fixture (`range_slider.json`), default
+labels, fixed y axes, step and to-date maths including roll-over, slider range widening, window dragging limits and
+fallback reasons. No tablet UI check was done; current local changes have no matching CI run.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3985,7 +4014,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | | G49 | Done in 101 | L | Native bar/heatmap/scatter/pie labels, generated `text_auto` attributes, text templates and info, placement, contrast, fit policy; reuses G48's formatter |
 | | G52 | Done in 102 | L | Native explicit ticks/formatting/units, linear equal-aspect axes, shared heatmap/scatter colour bounds, scatter marker size/symbol/opacity and data-unit error bars; unsupported combinations retain plotly.js |
 | | G51 | Done in 103 | L | Expanded native scatter click/box/lasso selection, original trace/point IDs, selected styling, Shift add/Ctrl toggle and clear; no kernel callback |
-| | G53 | 104–106 done; 107 open | L+ | In parts: shapes/annotations (104, done); overlaying and free axes (105, done); subplots/facets (106, done); range slider/selector (107); retain WebView until supported |
+| | G53 | Done locally (104–107) | L+ | In parts: shapes/annotations (104), overlaying and free axes (105), subplots/facets (106), range slider/selector (107); needs a tablet UI check; unsupported variants keep the WebView with a reason |
 | | G55 | – | L+ | Later: native FigureWidget comm/events and Python linked-chart callbacks; depends on G51 event identities, separate from saved MIME figures |
 | | G54 | – | M to assess; L to extract | Later: standalone Compose chart library with separate Plotly adapter; after G47-G52 state/interaction/event contracts stabilize |
 | | G41 | Done in 76 | S | **Zero-download syntax highlighting via `com.aardarch:aardink-languages:0.10.0`** (user, 11-17). Done in batch 76 (with stability pass): wired `BuiltInLanguages` (20 languages, `PlainText` excluded) ahead of `tm4e` + Open VSX Grammar Packs (with `languagePackOffer` quiet for built-in files and `(built in)` noted in the pack picker), added `BuiltInSemanticTokenizer` (`lastRawResult` `ScanCache` preservation) while keeping `LanguageConfiguration` (`A14`) disabled, keyed Markdown side-preview editors by path, and mapped `SyntaxPalette` (`classic` / `materialYou`), `HighContrast` font styles, and `EditorThemeParser.fromJson` (imported JSON themes) onto Aardink `TokenType` entries |

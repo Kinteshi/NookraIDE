@@ -80,7 +80,8 @@ scatter marker sizes/symbols/opacity and data-unit error bars when those setting
 charts also offer click, box and lasso selection of source points. Selection is local to the chart, with Shift to add,
 Ctrl to toggle, and a clear-selection control. Reference lines and regions, annotations, and secondary or free
 overlaying y/x axes (such as `make_subplots` with `secondary_y`), and subplots and facets (`make_subplots`, plotly
-express `facet_col`/`facet_row`) with linked axes are drawn natively too.
+express `facet_col`/`facet_row`) with linked axes are drawn natively too, as are the x range slider and, on date
+axes, range-selector buttons.
 
 ## Updating
 

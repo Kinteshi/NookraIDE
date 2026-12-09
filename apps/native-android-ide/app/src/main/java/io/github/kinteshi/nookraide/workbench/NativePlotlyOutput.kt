@@ -8,6 +8,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -295,6 +296,21 @@ private class PlotPanels {
     /** The pairs of axes that make up a panel: those traces use and each axis with its anchor. */
     var panelPairs: List<Pair<String, String>> = listOf("x" to "y")
         private set
+    /** Where the x range slider was drawn, and the x range it covers; null without one. */
+    var slider: Rect? = null
+    var sliderRange: ClosedFloatingPointRange<Double>? = null
+        private set
+    private var sliderBase: ClosedFloatingPointRange<Double>? = null
+
+    /**
+     * The slider's range: [base] widened to every view since, as plotly.js keeps it, so it never shrinks under a
+     * drag; it starts again from [base] when that changes or when [reset] (the view is back home).
+     */
+    fun coverSlider(base: ClosedFloatingPointRange<Double>, view: ClosedFloatingPointRange<Double>, reset: Boolean): ClosedFloatingPointRange<Double> {
+        val previous = sliderRange?.takeIf { sliderBase == base && !reset } ?: base
+        sliderBase = base
+        return (min(previous.start, view.start)..max(previous.endInclusive, view.endInclusive)).also { sliderRange = it }
+    }
 
     fun update(
         figure: PlotFigure,
@@ -303,6 +319,7 @@ private class PlotPanels {
     ) {
         this.spans.clear()
         this.spans.putAll(spans)
+        slider = null
         this.ranges.clear()
         this.ranges.putAll(ranges)
         reversed.clear()
@@ -415,6 +432,7 @@ internal fun PlotlyChart(
         figure.arrange(hidden)
         figure.autoRanges(hidden)
     }
+    val sliderFull = remember(figure, hidden) { figure.sliderRange(hidden) }
     val heatBitmaps = remember(figure) { HashMap<Pair<HeatmapTrace, Pair<Boolean, Boolean>>, ImageBitmap>() }
     val style = TextStyle(fontSize = 11.sp, color = colors.onSurfaceVariant)
     val tooltipStyle = TextStyle(fontSize = 12.sp, color = colors.onSurface)
@@ -449,6 +467,12 @@ internal fun PlotlyChart(
                 for (member in figure.matched(id)) if (moved.add(member) && member in ranges) ranges[member] = range
             }
         }
+        state.view = PlotView(ranges)
+    }
+    /** Shows [range] on the main x axis and the axes matched with it, as the range slider and selector do. */
+    fun showX(range: ClosedFloatingPointRange<Double>) {
+        val ranges = (state.view?.over(auto) ?: auto).toMutableMap()
+        for (id in figure.matched("x")) if (id in ranges) ranges[id] = range
         state.view = PlotView(ranges)
     }
     fun zoomAround(factorX: Double, factorY: Double, centre: Offset) {
@@ -501,6 +525,27 @@ internal fun PlotlyChart(
     DisposableEffect(zoomArea) { onDispose { OwnZoomAreas.areas.remove(zoomArea) } }
     Column(modifier.fillMaxWidth().semantics { contentDescription = description }) {
         figure.title?.let { Text(it, style = MaterialTheme.typography.titleSmall, color = colors.onSurface, modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)) }
+        if (state.interactive && pie == null && figure.x.rangeButtons.isNotEmpty()) {
+            // plotly.js floats the range selector over the top left of the plot; here it takes a row above it.
+            val current = (view?.over(auto) ?: auto).getValue("x")
+            val all = remember(figure, hidden) { figure.autoRanges(hidden, respectExplicitRange = false).getValue("x") }
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (button in figure.x.rangeButtons) {
+                    val target = button.range(current) ?: all
+                    val tolerance = (current.endInclusive - current.start).coerceAtLeast(1.0) * 1e-6
+                    val active = abs(target.start - current.start) <= tolerance && abs(target.endInclusive - current.endInclusive) <= tolerance
+                    Text(
+                        button.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                        modifier = Modifier
+                            .background(if (active) colors.primaryContainer else colors.surfaceContainerHigh, RoundedCornerShape(6.dp))
+                            .clickable(onClickLabel = "Show ${button.label}") { showX(target); hover = null }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
         Box(
             Modifier.fillMaxWidth().then(if (height == null) Modifier.weight(1f) else Modifier.height((height - 60).coerceAtLeast(160).dp))
                 .onGloballyPositioned { if (pie == null) OwnZoomAreas.areas[zoomArea] = it.boundsInWindow() },
@@ -560,6 +605,55 @@ internal fun PlotlyChart(
                         val mode = if (expandedViewer) state.mode else PlotInteractionMode.Scroll
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            val sliderRect = panels.slider
+                            val full = panels.sliderRange
+                            if (sliderRect != null && full != null && sliderRect.contains(down.position)) {
+                                // The range slider: drag the window or its edges, draw a new one, or tap to centre it.
+                                down.consume()
+                                val reversed = figure.x.reversed
+                                val fullSpan = full.endInclusive - full.start
+                                fun toData(px: Float): Double {
+                                    val f = ((px - sliderRect.left) / sliderRect.width).toDouble().coerceIn(0.0, 1.0)
+                                    return full.start + (if (reversed) 1 - f else f) * fullSpan
+                                }
+                                fun toPx(v: Double): Float =
+                                    sliderRect.left + ((v - full.start) / fullSpan).let { if (reversed) 1 - it else it }.toFloat() * sliderRect.width
+                                val window = (state.view?.over(auto) ?: auto).getValue("x")
+                                val grab = 16.dp.toPx()
+                                val minSpan = fullSpan * 12.dp.toPx() / sliderRect.width
+                                val toStart = abs(down.position.x - toPx(window.start))
+                                val toEnd = abs(down.position.x - toPx(window.endInclusive))
+                                val at = toData(down.position.x)
+                                val part = when {
+                                    min(toStart, toEnd) <= grab -> if (toStart <= toEnd) SliderPart.Start else SliderPart.End
+                                    at in window -> SliderPart.Window
+                                    else -> null
+                                }
+                                var horizontal: Boolean? = null
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    val moved = change.position - down.position
+                                    if (horizontal == null && moved.getDistance() > viewConfiguration.touchSlop) {
+                                        horizontal = abs(moved.x) >= abs(moved.y)
+                                        // A vertical drag is left to the notebook, to scroll past the chart.
+                                        if (horizontal == false) return@awaitEachGesture
+                                    }
+                                    if (horizontal == true) {
+                                        val now = toData(change.position.x)
+                                        if (part != null) {
+                                            showX(slideWindow(window, part, now - at, full, minSpan))
+                                        } else if (abs(now - at) >= minSpan) {
+                                            showX(min(at, now)..max(at, now))
+                                        }
+                                        change.consume()
+                                    }
+                                } while (event.changes.any { it.pressed })
+                                if (horizontal == null) {
+                                    showX(slideWindow(window, SliderPart.Window, at - (window.start + window.endInclusive) / 2, full, minSpan))
+                                }
+                                return@awaitEachGesture
+                            }
                             if (selectionSupported && mode in setOf(PlotInteractionMode.BoxSelect, PlotInteractionMode.LassoSelect)) {
                                 val points = mutableListOf(down.position)
                                 var lastPosition = down.position
@@ -671,6 +765,7 @@ internal fun PlotlyChart(
                     },
             ) {
                 if (pie != null) {
+                    panels.slider = null
                     val paper = Rect(8.dp.toPx(), 8.dp.toPx(), size.width - 8.dp.toPx(), size.height - 8.dp.toPx())
                     drawShapes(figure.shapes, below = true, panels, paper, colors.onSurface)
                     drawPie(pie, hidden, panels.main, measurer, style, figure.textPolicy, colors.onSurface)
@@ -680,7 +775,7 @@ internal fun PlotlyChart(
                     drawCartesian(
                         figure, hidden, view?.over(auto) ?: auto, panels, measurer, style,
                         colors.outlineVariant, colors.onSurfaceVariant, colors.onSurface, heatBitmaps,
-                        state.selectedPoints, state::traceKey, colors.primary,
+                        state.selectedPoints, state::traceKey, colors.primary, sliderFull, view == null,
                     )
                 }
                 hover?.let { drawTooltip(it, measurer, tooltipStyle, colors.surfaceContainerHigh, colors.outline) }
@@ -815,20 +910,24 @@ private fun DrawScope.drawCartesian(
     selectedPoints: Set<PlotPointIdentity>,
     traceKey: (Int) -> String?,
     selectionColor: Color,
+    sliderRange: ClosedFloatingPointRange<Double>?,
+    homeView: Boolean,
 ) {
+    val slider = figure.x.rangeSlider?.takeIf { sliderRange != null }
+    // The slider's height and the gaps around it, below the x tick labels and above the x title.
+    var sliderRoom = 0f
     val colorbar = figure.traces.filterIndexed { index, trace ->
         index !in hidden && trace is HeatmapTrace && trace.showScale
     }.firstOrNull() as? HeatmapTrace
     val axes = figure.axes.values.toList()
     // How far each axis's tick labels and title reach out from its line.
-    fun thickness(axis: PlotAxis): Float {
-        val labels = when {
-            !axis.showTickLabels -> 0.dp
-            axis.horizontal -> if (axis.type == PlotAxisType.Date) 40.dp else 26.dp
-            else -> 56.dp
-        }
-        return labels.toPx() + (if (axis.title != null) 16.dp.toPx() else 0f)
-    }
+    fun labelReach(axis: PlotAxis): Float = when {
+        !axis.showTickLabels -> 0.dp
+        axis.horizontal -> if (axis.type == PlotAxisType.Date) 40.dp else 26.dp
+        else -> 56.dp
+    }.toPx()
+    fun thickness(axis: PlotAxis): Float =
+        labelReach(axis) + (if (axis.id == "x") sliderRoom else 0f) + (if (axis.title != null) 16.dp.toPx() else 0f)
     // Paper annotations outside the plot, such as facet labels, get room in the margins.
     val paperNotes = figure.annotations.filter { it.xRef.kind == PlotRefKind.Paper && it.yRef.kind == PlotRefKind.Paper }
         .mapNotNull { note -> annotationLayout(note, measurer, style, axisText)?.let { note to annotationSize(note, it) } }
@@ -841,42 +940,56 @@ private fun DrawScope.drawCartesian(
     }
     // Margins leave room for labels outside the paper; an axis inside it (a narrowed domain) needs less.
     val colorbarRoom = if (colorbar != null) 52.dp.toPx() else 0f
-    var left = 8.dp.toPx()
-    var right = 12.dp.toPx() + colorbarRoom
-    var top = 8.dp.toPx()
-    var bottom = 8.dp.toPx()
-    repeat(3) {
-        val width = size.width - left - right
-        val height = size.height - top - bottom
-        var l = 8.dp.toPx()
-        var r = 12.dp.toPx()
-        var t = 8.dp.toPx()
-        var b = 8.dp.toPx()
-        for (axis in axes) {
-            val f = lineFraction(axis)
-            val need = thickness(axis)
-            when (axis.side) {
-                "left" -> l = max(l, need - (f * width).toFloat())
-                "right" -> r = max(r, need - ((1 - f) * width).toFloat())
-                "top" -> t = max(t, need - ((1 - f) * height).toFloat())
-                else -> b = max(b, need - (f * height).toFloat())
+    var left = 0f
+    var right = 0f
+    var top = 0f
+    var bottom = 0f
+    fun fitMargins() {
+        left = 8.dp.toPx()
+        right = 12.dp.toPx() + colorbarRoom
+        top = 8.dp.toPx()
+        bottom = 8.dp.toPx()
+        repeat(3) {
+            val width = size.width - left - right
+            val height = size.height - top - bottom
+            var l = 8.dp.toPx()
+            var r = 12.dp.toPx()
+            var t = 8.dp.toPx()
+            var b = 8.dp.toPx()
+            for (axis in axes) {
+                val f = lineFraction(axis)
+                val need = thickness(axis)
+                when (axis.side) {
+                    "left" -> l = max(l, need - (f * width).toFloat())
+                    "right" -> r = max(r, need - ((1 - f) * width).toFloat())
+                    "top" -> t = max(t, need - ((1 - f) * height).toFloat())
+                    else -> b = max(b, need - (f * height).toFloat())
+                }
             }
+            val room = 4.dp.toPx()
+            for ((note, box) in paperNotes) {
+                if (note.showArrow) continue
+                val at = Offset((left + note.x * width).toFloat(), (top + (1 - note.y) * height).toFloat())
+                val rect = annotationBox(note, at, box)
+                // At most a quarter of the chart each, so a note far off the paper can't squeeze the plot away.
+                l = max(l, min(left - rect.left + room, size.width / 4))
+                r = max(r, min(rect.right - (left + width) + room, size.width / 4))
+                t = max(t, min(top - rect.top + room, size.height / 4))
+                b = max(b, min(rect.bottom - (top + height) + room, size.height / 4))
+            }
+            left = l
+            right = r + colorbarRoom
+            top = t
+            bottom = b
         }
-        val room = 4.dp.toPx()
-        for ((note, box) in paperNotes) {
-            if (note.showArrow) continue
-            val at = Offset((left + note.x * width).toFloat(), (top + (1 - note.y) * height).toFloat())
-            val rect = annotationBox(note, at, box)
-            // At most a quarter of the chart each, so a note far off the paper can't squeeze the plot away.
-            l = max(l, min(left - rect.left + room, size.width / 4))
-            r = max(r, min(rect.right - (left + width) + room, size.width / 4))
-            t = max(t, min(top - rect.top + room, size.height / 4))
-            b = max(b, min(rect.bottom - (top + height) + room, size.height / 4))
-        }
-        left = l
-        right = r + colorbarRoom
-        top = t
-        bottom = b
+    }
+    sliderRoom = if (slider != null) 8.dp.toPx() else 0f
+    fitMargins()
+    if (slider != null) {
+        // The slider is [thickness] of the plot's final height, which shrinks by as much as the slider takes.
+        val plot = (size.height - top - bottom).coerceAtLeast(0f)
+        sliderRoom += (slider.thickness * plot / (1 + slider.thickness)).toFloat()
+        fitMargins()
     }
     val paper = Rect(left, top, size.width - right, size.height - bottom)
     if (paper.width <= 10 || paper.height <= 10) return
@@ -952,6 +1065,94 @@ private fun DrawScope.drawCartesian(
     }
 
     drawShapes(figure.shapes, below = true, panels, paper, labelText)
+    drawTraces(figure, hidden, { panels.of(it) }, measurer, style, labelText, heatBitmaps, selectedPoints, traceKey, selectionColor, labels = true)
+    // The colour bar spans every panel's height.
+    val ySpans = axes.filter { !it.horizontal }.mapNotNull { spans[it.id] }
+    colorbar?.let {
+        drawColorBar(it, Rect(area.left, ySpans.minOf { s -> s.first }, size.width - colorbarRoom - 12.dp.toPx(), ySpans.maxOf { s -> s.second }), measurer, style)
+    }
+    if (slider != null && sliderRange != null) {
+        // Widened to the view too, so the window never falls outside.
+        val covered = panels.coverSlider(sliderRange, ranges.getValue("x"), reset = homeView)
+        val x = figure.x
+        val line = x.anchor?.let { spans[figure.domainAxis(it).id]?.second } ?: (paper.bottom - x.position * paper.height).toFloat()
+        val top = line + labelReach(x) + 4.dp.toPx()
+        val rect = Rect(spans.getValue("x").first, top, spans.getValue("x").second, top + sliderRoom - 8.dp.toPx())
+        if (rect.height > 2f && rect.width > 2f && covered.endInclusive > covered.start) {
+            panels.slider = rect
+            drawRangeSlider(
+                figure, hidden, slider, rect, covered, ranges, measurer, style, grid, axisText, labelText, heatBitmaps,
+                traceKey, selectionColor,
+            )
+        }
+    }
+    drawShapes(figure.shapes, below = false, panels, paper, labelText)
+    drawAnnotations(figure.annotations, panels, paper, measurer, style, labelText)
+}
+
+/** The x range slider: the traces over the whole [full] range, the view's window clear and the rest shaded. */
+private fun DrawScope.drawRangeSlider(
+    figure: PlotFigure,
+    hidden: Set<Int>,
+    slider: PlotRangeSlider,
+    rect: Rect,
+    full: ClosedFloatingPointRange<Double>,
+    ranges: Map<String, ClosedFloatingPointRange<Double>>,
+    measurer: TextMeasurer,
+    style: TextStyle,
+    grid: Color,
+    axisText: Color,
+    labelText: Color,
+    heatBitmaps: HashMap<Pair<HeatmapTrace, Pair<Boolean, Boolean>>, ImageBitmap>,
+    traceKey: (Int) -> String?,
+    selectionColor: Color,
+) {
+    slider.background?.let { drawRect(Color(it), rect.topLeft, rect.size) }
+    // Each y axis keeps the plot's range ("match"), over the slider's height.
+    val geometries = HashMap<String, PlotGeometry>()
+    fun geometryOf(trace: PlotTrace): PlotGeometry = geometries.getOrPut(trace.yAxis) {
+        PlotGeometry().apply {
+            area = rect
+            x = full
+            y = ranges[trace.yAxis] ?: ranges.getValue("y")
+            xReversed = figure.x.reversed
+            yReversed = figure.axis(trace.yAxis).reversed
+            xAxis = "x"
+            yAxis = trace.yAxis
+        }
+    }
+    drawTraces(figure, hidden, ::geometryOf, measurer, style, labelText, heatBitmaps, emptySet(), traceKey, selectionColor, labels = false)
+    val window = ranges.getValue("x")
+    val g = geometryOf(figure.traces.firstOrNull() ?: return)
+    val a = g.px(window.start).coerceIn(rect.left, rect.right)
+    val b = g.px(window.endInclusive).coerceIn(rect.left, rect.right)
+    val shade = axisText.copy(alpha = 0.22f)
+    drawRect(shade, rect.topLeft, Size(min(a, b) - rect.left, rect.height))
+    drawRect(shade, Offset(max(a, b), rect.top), Size(rect.right - max(a, b), rect.height))
+    drawRect(grid, rect.topLeft, rect.size, style = Stroke(1.dp.toPx()))
+    if (slider.borderWidth > 0f) {
+        drawRect(Color(slider.border ?: 0xFF444444.toInt()), rect.topLeft, rect.size, style = Stroke(slider.borderWidth.dp.toPx()))
+    }
+    val handle = Size(4.dp.toPx(), rect.height / 2f)
+    for (edge in listOf(a, b)) {
+        drawRoundRect(axisText, Offset(edge - handle.width / 2f, rect.center.y - handle.height / 2f), handle, CornerRadius(2.dp.toPx()))
+    }
+}
+
+/** Every visible trace, each on [geometryOf]'s axes and clipped to them; [labels] off leaves out text labels. */
+private fun DrawScope.drawTraces(
+    figure: PlotFigure,
+    hidden: Set<Int>,
+    geometryOf: (PlotTrace) -> PlotGeometry,
+    measurer: TextMeasurer,
+    style: TextStyle,
+    labelText: Color,
+    heatBitmaps: HashMap<Pair<HeatmapTrace, Pair<Boolean, Boolean>>, ImageBitmap>,
+    selectedPoints: Set<PlotPointIdentity>,
+    traceKey: (Int) -> String?,
+    selectionColor: Color,
+    labels: Boolean,
+) {
     // tonexty fills to the trace before on the same axes.
     val previous = HashMap<Pair<String, String>, LineTrace>()
     figure.traces.forEachIndexed { index, trace ->
@@ -959,14 +1160,14 @@ private fun DrawScope.drawCartesian(
             if (trace is LineTrace) previous[trace.xAxis to trace.yAxis] = trace
             return@forEachIndexed
         }
-        val geometry = panels.of(trace)
+        val geometry = geometryOf(trace)
         val xAxis = figure.axis(trace.xAxis)
         val yAxis = figure.axis(trace.yAxis)
         clipRect(geometry.area.left, geometry.area.top, geometry.area.right, geometry.area.bottom) {
             when (trace) {
                 is HeatmapTrace -> {
                     drawHeatmap(trace, geometry, heatBitmaps)
-                    drawHeatmapLabels(trace, geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText)
+                    if (labels) drawHeatmapLabels(trace, geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText)
                 }
                 is BarTrace -> {
                     for (i in trace.start.indices) {
@@ -980,7 +1181,7 @@ private fun DrawScope.drawCartesian(
                         val normalized = Rect(min(rect.left, rect.right), min(rect.top, rect.bottom), max(rect.left, rect.right), max(rect.top, rect.bottom))
                         drawRect(color, Offset(normalized.left, normalized.top), Size(normalized.width, normalized.height))
                     }
-                    drawBarLabels(trace, geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText)
+                    if (labels) drawBarLabels(trace, geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText)
                 }
                 is BoxTrace -> drawBoxes(trace, geometry)
                 is LineTrace -> {
@@ -990,7 +1191,7 @@ private fun DrawScope.drawCartesian(
                     }.orEmpty()
                     drawLineTrace(
                         trace, previous[trace.xAxis to trace.yAxis], geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText,
-                        selectedIndices.takeIf { selectedPoints.isNotEmpty() }, selectedPoints.isNotEmpty(), selectionColor,
+                        selectedIndices.takeIf { selectedPoints.isNotEmpty() }, selectedPoints.isNotEmpty(), selectionColor, labels,
                     )
                     previous[trace.xAxis to trace.yAxis] = trace
                 }
@@ -998,13 +1199,6 @@ private fun DrawScope.drawCartesian(
             }
         }
     }
-    // The colour bar spans every panel's height.
-    val ySpans = axes.filter { !it.horizontal }.mapNotNull { spans[it.id] }
-    colorbar?.let {
-        drawColorBar(it, Rect(area.left, ySpans.minOf { s -> s.first }, size.width - colorbarRoom - 12.dp.toPx(), ySpans.maxOf { s -> s.second }), measurer, style)
-    }
-    drawShapes(figure.shapes, below = false, panels, paper, labelText)
-    drawAnnotations(figure.annotations, panels, paper, measurer, style, labelText)
 }
 
 private fun refX(ref: PlotRef, value: Double, g: PlotGeometry, paper: Rect): Float = when (ref.kind) {
@@ -1395,6 +1589,7 @@ private fun DrawScope.drawLineTrace(
     selectedIndices: Set<Int>?,
     dimUnselected: Boolean,
     selectionColor: Color,
+    labels: Boolean = true,
 ) {
     val n = trace.xs.size
     val color = Color(trace.color)
@@ -1460,7 +1655,7 @@ private fun DrawScope.drawLineTrace(
         }
     }
     val config = trace.text
-    if (!config.enabled) return
+    if (!config.enabled || !labels) return
     val stride = ((n + 399) / 400).coerceAtLeast(1)
     val labelRadius = if (trace.markers) trace.markerSize.dp.toPx() * 0.375f else 0f
     val gap = 3.dp.toPx()

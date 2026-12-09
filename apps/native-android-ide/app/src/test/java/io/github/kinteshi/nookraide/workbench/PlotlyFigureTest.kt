@@ -41,7 +41,7 @@ class PlotlyFigureTest {
         val rangeSlider = JsonParser.parseString(
             """{"data":[{"type":"scatter","x":[1],"y":[2]}],"layout":{"xaxis":{"rangeslider":{"visible":true}}}}""",
         ).asJsonObject
-        assertEquals("Axis range controls are not supported.", plotlyNativeSupportReason(rangeSlider))
+        assertNull(plotlyNativeSupportReason(rangeSlider))
         val selection = JsonParser.parseString(
             """{"data":[{"type":"scatter","x":[1],"y":[2]}],"layout":{"dragmode":"select"}}""",
         ).asJsonObject
@@ -482,6 +482,90 @@ class PlotlyFigureTest {
         // Separate panels: y2 keeps its own range.
         val ranges = figure.autoRanges(emptySet())
         assertTrue(ranges.getValue("y2").endInclusive > ranges.getValue("y").endInclusive)
+    }
+
+    @Test
+    fun drawsPlotlyExpressRangeSliderAndSelector() {
+        val source = json("range_slider")
+        assertNull(plotlyNativeSupportReason(source))
+        val figure = plotlyFigure(source)!!
+        assertEquals(0.15, figure.x.rangeSlider!!.thickness, 1e-9)
+        assertEquals(listOf("1m", "6m", "YTD", "1y", "all"), figure.x.rangeButtons.map { it.label })
+        // As in plotly.js, the y axis under a range slider doesn't zoom unless the figure says it may.
+        assertTrue(figure.y.fixedRange)
+        assertEquals(figure.autoRanges(emptySet(), respectExplicitRange = false).getValue("x"), figure.sliderRange(emptySet()))
+
+        val labels = plotlyFigure(
+            JsonParser.parseString(
+                """{"data":[{"type":"scatter","x":["2024-01-01","2024-03-01"],"y":[1,2]}],"layout":{"xaxis":{"rangeselector":{"buttons":[
+                  {"step":"day","count":3},{"step":"all"},{},{"label":"hidden","visible":false}]}},"yaxis":{"fixedrange":false}}}""",
+            ).asJsonObject,
+        )!!
+        assertEquals(listOf("3d", "all", "1m"), labels.x.rangeButtons.map { it.label })
+        assertNull(labels.x.rangeSlider)
+        assertFalse(labels.y.fixedRange)
+    }
+
+    @Test
+    fun rangeButtonsCountBackFromTheEndOfTheView() {
+        fun ms(text: String) = java.time.Instant.parse(text).toEpochMilli().toDouble()
+        fun start(button: PlotRangeButton, end: String) = button.range(0.0..ms(end))?.start
+        val end = "2024-08-15T12:00:00Z"
+        assertEquals(ms("2024-07-15T12:00:00Z"), start(PlotRangeButton("1m", "month"), end)!!, 0.0)
+        assertEquals(ms("2024-08-12T12:00:00Z"), start(PlotRangeButton("3d", "day", count = 3), end)!!, 0.0)
+        // To date: the first whole step after counting back, so one year to date starts on New Year's Day.
+        assertEquals(ms("2024-01-01T00:00:00Z"), start(PlotRangeButton("YTD", "year", "todate"), end)!!, 0.0)
+        assertEquals(ms("2024-03-01T00:00:00Z"), start(PlotRangeButton("6m", "month", "todate", 6), end)!!, 0.0)
+        assertEquals(ms("2023-01-01T00:00:00Z"), start(PlotRangeButton("YTD", "year", "todate"), "2024-01-01T00:00:00Z")!!, 0.0)
+        // Past the end of a shorter month, dates roll over as in JavaScript.
+        assertEquals(ms("2024-07-01T00:00:00Z"), start(PlotRangeButton("6m", "month", count = 6), "2024-12-31T00:00:00Z")!!, 0.0)
+        assertEquals(ms("2023-03-01T00:00:00Z"), start(PlotRangeButton("1y", "year"), "2024-02-29T00:00:00Z")!!, 0.0)
+        assertEquals(ms(end), PlotRangeButton("1h", "hour").range(0.0..ms(end))!!.endInclusive, 0.0)
+        assertNull(PlotRangeButton("all", "all").range(0.0..ms(end)))
+    }
+
+    @Test
+    fun rangeSliderCoversTheDataAndTheAxisRange() {
+        fun slider(xaxis: String) = plotlyFigure(
+            JsonParser.parseString("""{"data":[{"type":"scatter","x":[1,10],"y":[1,2]}],"layout":{"xaxis":$xaxis}}""").asJsonObject,
+        )!!.sliderRange(emptySet())!!
+        val data = slider("""{"rangeslider":{}}""")
+        assertTrue(data.start > 0.0 && data.start <= 1.0 && data.endInclusive >= 10.0 && data.endInclusive < 11.0)
+        assertEquals(-5.0..20.0, slider("""{"range":[-5,20],"rangeslider":{"visible":true}}"""))
+        // Its own range is widened to the axis range, so the view's window always fits.
+        assertEquals(-5.0..20.0, slider("""{"range":[-5,20],"rangeslider":{"range":[2,5]}}"""))
+        assertEquals(-5.0..30.0, slider("""{"range":[-5,20],"rangeslider":{"range":[2,30]}}"""))
+
+        val full = 0.0..100.0
+        assertEquals(80.0..100.0, slideWindow(60.0..80.0, SliderPart.Window, 30.0, full, 1.0))
+        assertEquals(0.0..20.0, slideWindow(10.0..30.0, SliderPart.Window, -30.0, full, 1.0))
+        assertEquals(29.0..30.0, slideWindow(10.0..30.0, SliderPart.Start, 50.0, full, 1.0))
+        assertEquals(10.0..100.0, slideWindow(10.0..30.0, SliderPart.End, 500.0, full, 1.0))
+        assertEquals(0.0..100.0, slideWindow(-10.0..200.0, SliderPart.Window, 5.0, full, 1.0))
+    }
+
+    @Test
+    fun leavesUnsupportedRangeControlsToPlotlyJs() {
+        fun reason(data: String, layout: String) =
+            plotlyNativeSupportReason(JsonParser.parseString("""{"data":[$data],"layout":$layout}""").asJsonObject)
+        val dates = """{"type":"scatter","x":["2024-01-01","2024-02-01"],"y":[1,2]}"""
+        val numbers = """{"type":"scatter","x":[1,2],"y":[1,2]}"""
+        assertEquals(
+            "Range sliders are only supported on a single x axis.",
+            reason("$numbers,{\"type\":\"scatter\",\"x\":[1],\"y\":[1],\"xaxis\":\"x2\"}", """{"xaxis":{"rangeslider":{}},"xaxis2":{"overlaying":"x"}}"""),
+        )
+        assertEquals("Range sliders need the x axis at the bottom.", reason(numbers, """{"xaxis":{"side":"top","rangeslider":{}}}"""))
+        assertEquals("Range sliders can only match the plot's y range.", reason(numbers, """{"xaxis":{"rangeslider":{"yaxis":{"rangemode":"fixed"}}}}"""))
+        assertEquals("Range slider property 'font' is not supported.", reason(numbers, """{"xaxis":{"rangeslider":{"font":{}}}}"""))
+        assertNull(reason(numbers, """{"xaxis":{"rangeslider":{"visible":false,"font":{}}}}"""))
+        assertEquals("Range selectors need a date axis.", reason(numbers, """{"xaxis":{"rangeselector":{"buttons":[{"step":"all"}]}}}"""))
+        assertEquals("This range selector step is not supported.", reason(dates, """{"xaxis":{"rangeselector":{"buttons":[{"step":"week"}]}}}"""))
+        assertEquals("Range selector counts must be whole numbers.", reason(dates, """{"xaxis":{"rangeselector":{"buttons":[{"count":1.5}]}}}"""))
+        assertEquals(
+            "Range selectors are only supported on the main x axis.",
+            reason("$dates,{\"type\":\"scatter\",\"x\":[\"2024-01-01\"],\"y\":[1],\"yaxis\":\"y2\",\"xaxis\":\"x2\"}",
+                """{"xaxis2":{"anchor":"y2","domain":[0.5,1],"rangeselector":{"buttons":[{"step":"all"}]}},"xaxis":{"domain":[0,0.4]},"yaxis2":{"anchor":"x2"}}"""),
+        )
     }
 
     @Test

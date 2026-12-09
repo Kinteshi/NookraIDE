@@ -6,7 +6,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.Instant
+import java.time.YearMonth
 import java.time.ZoneOffset
+import java.time.temporal.ChronoUnit
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.Locale
@@ -22,8 +25,9 @@ import kotlin.math.roundToLong
 /*
  * A Plotly figure (`application/vnd.plotly.v1+json`) read into what the native chart draws: one cartesian plot of
  * scatter, bar, histogram, box and heatmap traces, on one or more panels (subplots and facets, with overlaying and
- * matched axes), or one pie, with line/rect/circle shapes and annotations. Anything else (3D, maps, animations and
- * unsupported text semantics) is left to plotly.js: [plotlyFigure] returns null for it.
+ * matched axes, and an x range slider and selector), or one pie, with line/rect/circle shapes and annotations.
+ * Anything else (3D, maps, animations and unsupported text semantics) is left to plotly.js: [plotlyFigure] returns
+ * null for it.
  */
 
 enum class PlotAxisType { Linear, Log, Date, Category }
@@ -55,6 +59,9 @@ class PlotAxis(
     /** The axis this one shares its range with through `matches` (the end of the chain), or null. */
     val matches: String? = null,
     val showTickLabels: Boolean = true,
+    val rangeSlider: PlotRangeSlider? = null,
+    /** Range-selector buttons, shown above the chart; only on the main x axis when it holds dates. */
+    val rangeButtons: List<PlotRangeButton> = emptyList(),
 ) {
     val horizontal: Boolean get() = id.startsWith("x")
 
@@ -72,6 +79,77 @@ class PlotAxis(
         }
         return decorateTick(label)
     }
+}
+
+/** A range slider: an overview of the traces under the x axis, [thickness] of the plot high, marking the view. */
+data class PlotRangeSlider(
+    val thickness: Double = 0.15,
+    /** The x range it covers, or null for all the data and the axis range. */
+    val range: ClosedFloatingPointRange<Double>? = null,
+    val background: Int? = null,
+    val border: Int? = null,
+    val borderWidth: Float = 0f,
+)
+
+/**
+ * A range-selector button: [count] [step]s back from the end of the view ("backward"), or from the first whole
+ * step after that ("todate", such as year to date), or, for the `all` step, the full autorange.
+ */
+data class PlotRangeButton(val label: String, val step: String, val stepMode: String = "backward", val count: Int = 1) {
+    /** The x range in epoch milliseconds the button shows from [current], or null for autorange. */
+    fun range(current: ClosedFloatingPointRange<Double>): ClosedFloatingPointRange<Double>? {
+        val unit = when (step) {
+            "year" -> ChronoUnit.YEARS
+            "month" -> ChronoUnit.MONTHS
+            "day" -> ChronoUnit.DAYS
+            "hour" -> ChronoUnit.HOURS
+            "minute" -> ChronoUnit.MINUTES
+            "second" -> ChronoUnit.SECONDS
+            else -> return null
+        }
+        val end = LocalDateTime.ofInstant(Instant.ofEpochMilli(floor(current.endInclusive).toLong()), ZoneOffset.UTC)
+        // Months and years roll over as JavaScript dates do (May 31 less a month is May 1), not to the month's end.
+        fun monthsBack(months: Long) =
+            YearMonth.from(end).minusMonths(months).atDay(1).atTime(end.toLocalTime()).plusDays(end.dayOfMonth - 1L)
+        val back = when (unit) {
+            ChronoUnit.MONTHS -> monthsBack(count.toLong())
+            ChronoUnit.YEARS -> monthsBack(12L * count)
+            else -> end.minus(count.toLong(), unit)
+        }
+        val start = if (stepMode == "todate") {
+            // The first whole step at or after `back`, as d3's utc interval ceil.
+            val floored = when (unit) {
+                ChronoUnit.YEARS -> back.withDayOfYear(1).truncatedTo(ChronoUnit.DAYS)
+                ChronoUnit.MONTHS -> back.withDayOfMonth(1).truncatedTo(ChronoUnit.DAYS)
+                else -> back.truncatedTo(unit)
+            }
+            if (floored < back) floored.plus(1, unit) else floored
+        } else back
+        return start.toInstant(ZoneOffset.UTC).toEpochMilli().toDouble()..current.endInclusive
+    }
+}
+
+/** What a drag on the range slider moves: the window's start or end edge, or the whole window. */
+internal enum class SliderPart { Start, End, Window }
+
+/**
+ * The x view after dragging [part] of the slider window [from] by [delta] data units: held inside [full], and at
+ * least [minSpan] wide when an edge moves.
+ */
+internal fun slideWindow(
+    from: ClosedFloatingPointRange<Double>,
+    part: SliderPart,
+    delta: Double,
+    full: ClosedFloatingPointRange<Double>,
+    minSpan: Double,
+): ClosedFloatingPointRange<Double> = when (part) {
+    SliderPart.Window -> {
+        val span = min(from.endInclusive - from.start, full.endInclusive - full.start)
+        val start = (from.start + delta).coerceIn(full.start, full.endInclusive - span)
+        start..(start + span)
+    }
+    SliderPart.Start -> (from.start + delta).coerceIn(full.start, max(full.start, from.endInclusive - minSpan))..from.endInclusive
+    SliderPart.End -> from.start..(from.endInclusive + delta).coerceIn(min(full.endInclusive, from.start + minSpan), full.endInclusive)
 }
 
 sealed class PlotTrace {
@@ -252,6 +330,17 @@ class PlotFigure(
     fun matched(id: String): List<String> {
         val root = axis(id).matches ?: id
         return axes.values.filter { (it.matches ?: it.id) == root }.map(PlotAxis::id).ifEmpty { listOf(id) }
+    }
+
+    /**
+     * What the x range slider covers: its own range or all the data, widened to the axis range as plotly.js does;
+     * null without one.
+     */
+    fun sliderRange(hidden: Set<Int>): ClosedFloatingPointRange<Double>? {
+        val slider = x.rangeSlider ?: return null
+        val data = slider.range ?: autoRanges(hidden, respectExplicitRange = false).getValue("x")
+        val set = x.range ?: return data
+        return min(data.start, set.start)..max(data.endInclusive, set.endInclusive)
     }
 
     /** The traces a legend entry for trace [index] shows and hides: its legend group, or itself. */
@@ -844,6 +933,84 @@ private fun axisStructureReason(layout: JsonObject, ids: List<String>): String? 
     return null
 }
 
+private val RANGE_SLIDER_KEYS = setOf("visible", "thickness", "range", "autorange", "bgcolor", "bordercolor", "borderwidth")
+private val RANGE_SELECTOR_KEYS = setOf(
+    "visible", "buttons", "x", "y", "xanchor", "yanchor", "bgcolor", "activecolor", "bordercolor", "borderwidth", "font",
+)
+private val RANGE_BUTTON_KEYS = setOf("visible", "step", "stepmode", "count", "label", "name", "templateitemname")
+private val RANGE_STEPS = setOf("month", "year", "day", "hour", "minute", "second", "all")
+
+private fun rangeSliderVisible(axis: JsonObject): Boolean {
+    val slider = axis.get("rangeslider")?.takeUnless(JsonElement::isJsonNull) ?: return false
+    return slider.isJsonObject && slider.asJsonObject.get("visible")?.takeUnless(JsonElement::isJsonNull)?.asBooleanOrNull() != false
+}
+
+private fun visibleRangeButtons(axis: JsonObject): List<JsonObject> {
+    val selector = axis.obj("rangeselector") ?: return emptyList()
+    val buttons = selector.get("buttons")?.takeIf(JsonElement::isJsonArray)?.asJsonArray?.mapNotNull { it.takeIf(JsonElement::isJsonObject)?.asJsonObject }
+        .orEmpty()
+    if (selector.get("visible")?.asBooleanOrNull() == false) return emptyList()
+    return buttons.filter { it.get("visible")?.asBooleanOrNull() != false }
+}
+
+/** Why the axis's range slider or selector can't be drawn natively, or null. */
+private fun rangeControlReason(id: String, axis: JsonObject, type: PlotAxisType, ids: List<String>): String? {
+    axis.get("rangeslider")?.takeUnless(JsonElement::isJsonNull)?.let { element ->
+        val slider = element.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: return "Range sliders must be objects."
+        if (slider.has("visible") && !slider.get("visible").isJsonNull && slider.get("visible").asBooleanOrNull() == null) {
+            return "Range slider visibility must be boolean."
+        }
+        if (!rangeSliderVisible(axis)) return@let
+        if (id != "x" || ids.any { it != "x" && it.startsWith('x') }) return "Range sliders are only supported on a single x axis."
+        if (axis.str("side") == "top") return "Range sliders need the x axis at the bottom."
+        for (key in slider.keySet()) {
+            if (key in RANGE_SLIDER_KEYS) continue
+            if (!Regex("""yaxis\d*""").matches(key)) return "Range slider property '$key' is not supported."
+            val y = slider.get(key)?.takeUnless(JsonElement::isJsonNull)?.let {
+                it.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: return "Range slider y settings must be objects."
+            } ?: continue
+            if (y.keySet().any { it != "rangemode" && it != "range" } || y.str("rangemode") !in setOf(null, "match")) {
+                return "Range sliders can only match the plot's y range."
+            }
+        }
+        slider.get("thickness")?.takeUnless(JsonElement::isJsonNull)?.let {
+            if (it.asDoubleOrNull()?.let { t -> t > 0.0 && t <= 1.0 } != true) return "Range slider thickness must be above 0 and at most 1."
+        }
+        slider.get("borderwidth")?.takeUnless(JsonElement::isJsonNull)?.let {
+            if (it.asDoubleOrNull()?.let { w -> w >= 0.0 && w.isFinite() } != true) return "Range slider border width must not be negative."
+        }
+        if (slider.has("autorange") && !slider.get("autorange").isJsonNull && slider.get("autorange").asBooleanOrNull() == null) {
+            return "Range slider autorange must be boolean."
+        }
+        slider.get("range")?.takeUnless(JsonElement::isJsonNull)?.let {
+            if (!it.isJsonArray || it.asJsonArray.size() != 2) return "A range slider range must have two values."
+        }
+        for (key in listOf("bgcolor", "bordercolor")) {
+            slider.get(key)?.takeUnless(JsonElement::isJsonNull)?.let { if (parsePlotColor(it.asStringOrNull()) == null) return "This range slider color is not supported." }
+        }
+    }
+    axis.get("rangeselector")?.takeUnless(JsonElement::isJsonNull)?.let { element ->
+        val selector = element.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: return "Range selectors must be objects."
+        selector.keySet().firstOrNull { it !in RANGE_SELECTOR_KEYS }?.let { return "Range selector property '$it' is not supported." }
+        val buttons = selector.get("buttons")?.takeUnless(JsonElement::isJsonNull)?.let { list ->
+            list.takeIf(JsonElement::isJsonArray)?.asJsonArray?.map { it.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: return "Range selector buttons must be objects." }
+                ?: return "Range selector buttons must be a list."
+        }.orEmpty()
+        for (button in buttons) {
+            button.keySet().firstOrNull { it !in RANGE_BUTTON_KEYS }?.let { return "Range selector button property '$it' is not supported." }
+            if ((button.str("step") ?: "month") !in RANGE_STEPS) return "This range selector step is not supported."
+            if ((button.str("stepmode") ?: "backward") !in setOf("backward", "todate")) return "This range selector step mode is not supported."
+            button.get("count")?.takeUnless(JsonElement::isJsonNull)?.let {
+                if (it.asDoubleOrNull()?.let { c -> c >= 0 && c == floor(c) && c < 10_000 } != true) return "Range selector counts must be whole numbers."
+            }
+        }
+        if (visibleRangeButtons(axis).isEmpty()) return@let
+        if (id != "x") return "Range selectors are only supported on the main x axis."
+        if (type != PlotAxisType.Date) return "Range selectors need a date axis."
+    }
+    return null
+}
+
 /**
  * Follows each axis's `matches` to the axis at the end of the chain, which the matched axes share a range with, or
  * gives a reason plotly.js should draw them instead.
@@ -1289,7 +1456,7 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
         val type = axisTypes.getValue(id)
         val axisLabels = categories(axis, axisValues.getValue(id))
         validAxisTicks(axis, type, axisLabels)?.let { return it }
-        if (nonEmpty(axis.get("rangeselector")) || nonEmpty(axis.get("rangeslider"))) return "Axis range controls are not supported."
+        rangeControlReason(id, axis, type, axisIds)?.let { return it }
         if (nonEmpty(axis.get("uirevision"))) return "Independent axis revisions are not supported."
     }
     if (nonEmpty(layout.obj("legend")?.get("uirevision"))) return "Independent legend state revisions are not supported."
@@ -1873,14 +2040,37 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val type = axisTypes.getValue(id)
         val categories = axisCategories.getValue(id)
         val reversed = json.str("autorange") == "reversed"
-        val range = json.get("range")?.takeIf(JsonElement::isJsonArray)?.asJsonArray?.takeIf { it.size() == 2 && json.get("autorange")?.asBooleanOrNull() != true }
-            ?.let { r ->
-                val values = Values.of(r)
-                val index = categories.withIndex().associate { it.value to it.index.toDouble() }
-                val a = coordinate(values, 0, if (type == PlotAxisType.Log) PlotAxisType.Linear else type, index)
-                val b = coordinate(values, 1, if (type == PlotAxisType.Log) PlotAxisType.Linear else type, index)
-                if (a.isNaN() || b.isNaN()) null else if (a <= b) a..b else b..a
+        fun rangeOf(owner: JsonObject): ClosedFloatingPointRange<Double>? =
+            owner.get("range")?.takeIf(JsonElement::isJsonArray)?.asJsonArray?.takeIf { it.size() == 2 && owner.get("autorange")?.asBooleanOrNull() != true }
+                ?.let { r ->
+                    val values = Values.of(r)
+                    val index = categories.withIndex().associate { it.value to it.index.toDouble() }
+                    val a = coordinate(values, 0, if (type == PlotAxisType.Log) PlotAxisType.Linear else type, index)
+                    val b = coordinate(values, 1, if (type == PlotAxisType.Log) PlotAxisType.Linear else type, index)
+                    if (a.isNaN() || b.isNaN()) null else if (a <= b) a..b else b..a
+                }
+        val range = rangeOf(json)
+        val rangeSlider = json.obj("rangeslider")?.takeIf { id == "x" && rangeSliderVisible(json) }?.let { slider ->
+            PlotRangeSlider(
+                thickness = slider.get("thickness")?.asDoubleOrNull() ?: 0.15,
+                range = rangeOf(slider),
+                background = parsePlotColor(slider.str("bgcolor")),
+                border = parsePlotColor(slider.str("bordercolor")) ?: 0xFF444444.toInt(),
+                borderWidth = slider.get("borderwidth")?.asDoubleOrNull()?.toFloat() ?: 0f,
+            )
+        }
+        val rangeButtons = if (id == "x" && type == PlotAxisType.Date) {
+            visibleRangeButtons(json).map { button ->
+                val step = button.str("step") ?: "month"
+                val count = button.get("count")?.asDoubleOrNull()?.toInt() ?: 1
+                PlotRangeButton(
+                    label = button.str("label")?.takeIf(String::isNotEmpty)?.let(::plainPlotText) ?: if (step == "all") "all" else "$count${step.first()}",
+                    step = step,
+                    stepMode = button.str("stepmode") ?: "backward",
+                    count = count,
+                )
             }
+        } else emptyList()
         val axisTitle = json.get("title")?.let { if (it.isJsonObject) it.asJsonObject.str("text") else it.asStringOrNull() }?.let(::plainPlotText)
         val index = categories.withIndex().associate { it.value to it.index.toDouble() }
         val tickValues = json.get("tickvals")?.takeIf(JsonElement::isJsonArray)?.let { element ->
@@ -1890,7 +2080,9 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val tickText = json.get("ticktext")?.takeIf(JsonElement::isJsonArray)?.asJsonArray?.map { it.asStringOrNull() }
         return PlotAxis(
             type, axisTitle, categories, range, reversed,
-            json.get("fixedrange")?.asBooleanOrNull() == true,
+            // As in plotly.js, y axes on an x axis with a range slider are fixed unless set otherwise.
+            json.get("fixedrange")?.asBooleanOrNull()
+                ?: (!id.startsWith("x") && rangeSliderVisible(axisLayouts.getValue("x")) && (json.str("anchor") ?: "x") == "x"),
             tickValues,
             tickText,
             json.str("tickformat"),
@@ -1912,6 +2104,8 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             showGrid = json.get("showgrid")?.asBooleanOrNull() ?: (json.str("overlaying") == null),
             matches = root(id).takeIf { it != id },
             showTickLabels = json.get("showticklabels")?.asBooleanOrNull() ?: true,
+            rangeSlider = rangeSlider,
+            rangeButtons = rangeButtons,
         )
     }
     val legendTraces = read.count { it.showLegend && it !is HeatmapTrace }
