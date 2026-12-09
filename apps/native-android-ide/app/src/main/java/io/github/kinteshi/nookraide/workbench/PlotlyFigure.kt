@@ -21,9 +21,9 @@ import kotlin.math.roundToLong
 
 /*
  * A Plotly figure (`application/vnd.plotly.v1+json`) read into what the native chart draws: one cartesian plot of
- * scatter, bar, histogram, box and heatmap traces, or one pie, with line/rect/circle shapes and annotations. Anything
- * else (subplots, 3D, maps, animations and unsupported text semantics) is left to plotly.js: [plotlyFigure] returns
- * null for it.
+ * scatter, bar, histogram, box and heatmap traces, with any overlaying secondary axes, or one pie, with
+ * line/rect/circle shapes and annotations. Anything else (subplots, 3D, maps, animations and unsupported text
+ * semantics) is left to plotly.js: [plotlyFigure] returns null for it.
  */
 
 enum class PlotAxisType { Linear, Log, Date, Category }
@@ -41,7 +41,20 @@ class PlotAxis(
     val tickFormat: String? = null,
     val tickPrefix: String = "",
     val tickSuffix: String = "",
+    /** Plotly's axis id: x, y, x2, y3, ... */
+    val id: String = "x",
+    /** Where the axis spans the paper, as a fraction; an overlaying axis takes the domain of the axis it overlays. */
+    val domain: ClosedFloatingPointRange<Double> = 0.0..1.0,
+    /** bottom or top for an x axis, left or right for a y axis. */
+    val side: String = if (id.startsWith("x")) "bottom" else "left",
+    val overlaying: String? = null,
+    /** The counter axis the axis line sits on, or null for `free` at [position] on the paper. */
+    val anchor: String? = if (id.startsWith("x")) "y" else "x",
+    val position: Double = 0.0,
+    val showGrid: Boolean = overlaying == null,
 ) {
+    val horizontal: Boolean get() = id.startsWith("x")
+
     fun decorateTick(label: String): String = tickPrefix + label + tickSuffix
 
     fun label(value: Double, step: Double = 0.0): String {
@@ -66,6 +79,9 @@ sealed class PlotTrace {
     abstract val hidden: Boolean
     var hover: PlotHoverConfig = PlotHoverConfig()
     var text: PlotTextConfig = PlotTextConfig()
+    /** The axes the trace is drawn on: x, x2, ... and y, y2, ... */
+    var xAxis: String = "x"
+    var yAxis: String = "y"
 }
 
 enum class PlotHoverMode { Closest, X, Y, XUnified, YUnified, Off }
@@ -213,34 +229,62 @@ class PlotFigure(
     val equalAspect: Boolean = false,
     val shapes: List<PlotShape> = emptyList(),
     val annotations: List<PlotAnnotation> = emptyList(),
+    extraAxes: List<PlotAxis> = emptyList(),
 ) {
+    /** Every axis by id, the main x and y first. */
+    val axes: Map<String, PlotAxis> = LinkedHashMap<String, PlotAxis>().apply {
+        put("x", x)
+        put("y", y)
+        extraAxes.forEach { put(it.id, it) }
+    }
+
+    fun axis(id: String): PlotAxis = axes[id] ?: if (id.startsWith("x")) x else y
+
+    /** The axis whose domain [id] takes: itself, or the axis it overlays. */
+    fun domainAxis(id: String): PlotAxis = axis(id).let { axis -> axis.overlaying?.let(::axis) ?: axis }
+
     /**
      * Places bars and boxes among the traces not [hidden], as Plotly leaves legend-only traces out of stacks and
      * groups. Writes the traces' geometry; call on the thread that draws them.
      */
     fun arrange(hidden: Set<Int>) {
         val shown = traces.filterIndexed { index, _ -> index !in hidden }
-        layoutBars(shown.filterIsInstance<BarTrace>(), layout)
-        layoutBoxes(shown.filterIsInstance<BoxTrace>(), layout, categoryX)
+        // As plotly.js does, bars and boxes are grouped within one pair of axes, so overlaid axes don't share slots.
+        shown.filterIsInstance<BarTrace>().groupBy { it.xAxis to it.yAxis }.values.forEach { layoutBars(it, layout) }
+        shown.filterIsInstance<BoxTrace>().groupBy { it.xAxis to it.yAxis }.forEach { (pair, boxes) ->
+            layoutBoxes(boxes, layout, if (pair.first == "x") categoryX else axis(pair.first).type == PlotAxisType.Category)
+        }
     }
 
     val pie: PieTrace? get() = traces.singleOrNull() as? PieTrace
     val heatmap: HeatmapTrace? get() = traces.firstOrNull { it is HeatmapTrace } as? HeatmapTrace
 
-    /** What autorange shows with [hidden] traces switched off: x then y, padded as Plotly pads them. */
+    /** What autorange shows on the main x and y axes with [hidden] traces switched off. */
     fun autoRange(
         hidden: Set<Int>,
         respectExplicitRange: Boolean = true,
-    ): Pair<ClosedFloatingPointRange<Double>, ClosedFloatingPointRange<Double>> {
-        val xr = Extent()
-        val yr = Extent()
-        var padX = false
-        var padY = false
-        // Bars and fills start at zero, so there's no margin past it.
-        var zeroX = false
-        var zeroY = false
+    ): Pair<ClosedFloatingPointRange<Double>, ClosedFloatingPointRange<Double>> =
+        autoRanges(hidden, respectExplicitRange).let { it.getValue("x") to it.getValue("y") }
+
+    /** What autorange shows on every axis with [hidden] traces switched off, padded as Plotly pads them. */
+    fun autoRanges(
+        hidden: Set<Int>,
+        respectExplicitRange: Boolean = true,
+    ): Map<String, ClosedFloatingPointRange<Double>> {
+        class Fit {
+            val extent = Extent()
+            var pad = false
+            // Bars and fills start at zero, so there's no margin past it.
+            var zero = false
+        }
+        val fits = axes.keys.associateWith { Fit() }
+        fun fit(id: String): Fit = fits[id] ?: fits.getValue(if (id.startsWith("x")) "x" else "y")
         traces.forEachIndexed { index, trace ->
             if (index in hidden) return@forEachIndexed
+            val fx = fit(trace.xAxis)
+            val fy = fit(trace.yAxis)
+            val xr = fx.extent
+            val yr = fy.extent
             when (trace) {
                 is LineTrace -> {
                     for (i in trace.xs.indices) if (!trace.ys[i].isNaN()) {
@@ -249,10 +293,10 @@ class PlotFigure(
                     }
                     if (trace.fill != PlotFill.None) {
                         yr += 0.0
-                        zeroY = true
+                        fy.zero = true
                     }
-                    padX = padX || trace.markers
-                    padY = true
+                    fx.pad = fx.pad || trace.markers
+                    fy.pad = true
                 }
                 is BarTrace -> {
                     val (position, value) = if (trace.horizontal) yr to xr else xr to yr
@@ -264,11 +308,11 @@ class PlotFigure(
                         value += trace.high[i]
                     }
                     if (trace.horizontal) {
-                        padX = true
-                        zeroX = true
+                        fx.pad = true
+                        fx.zero = true
                     } else {
-                        padY = true
-                        zeroY = true
+                        fy.pad = true
+                        fy.zero = true
                     }
                 }
                 is BoxTrace -> for (box in trace.boxes) {
@@ -277,7 +321,7 @@ class PlotFigure(
                     yr += box.min
                     yr += box.max
                     box.outliers.forEach { yr += it }
-                    padY = true
+                    fy.pad = true
                 }
                 is HeatmapTrace -> {
                     trace.xEdges.forEach { xr += it }
@@ -288,12 +332,12 @@ class PlotFigure(
         }
         // As plotly.js does, shapes and annotations in data coordinates stretch autorange to stay in view.
         for (shape in shapes) {
-            if (shape.xRef.kind == PlotRefKind.Data) { xr += shape.x0; xr += shape.x1 }
-            if (shape.yRef.kind == PlotRefKind.Data) { yr += shape.y0; yr += shape.y1 }
+            if (shape.xRef.kind == PlotRefKind.Data) fit(shape.xRef.axis).extent.let { it += shape.x0; it += shape.x1 }
+            if (shape.yRef.kind == PlotRefKind.Data) fit(shape.yRef.axis).extent.let { it += shape.y0; it += shape.y1 }
         }
         for (annotation in annotations) {
-            if (annotation.xRef.kind == PlotRefKind.Data) xr += annotation.x
-            if (annotation.yRef.kind == PlotRefKind.Data) yr += annotation.y
+            if (annotation.xRef.kind == PlotRefKind.Data) fit(annotation.xRef.axis).extent += annotation.x
+            if (annotation.yRef.kind == PlotRefKind.Data) fit(annotation.yRef.axis).extent += annotation.y
         }
         fun ClosedFloatingPointRange<Double>.padded(pad: Boolean, zero: Boolean, type: PlotAxisType): ClosedFloatingPointRange<Double> {
             if (start == endInclusive) {
@@ -306,9 +350,10 @@ class PlotFigure(
             val high = if (zero && endInclusive == 0.0) 0.0 else endInclusive + margin
             return low..high
         }
-        val xRange = x.range.takeIf { respectExplicitRange } ?: xr.range().padded(padX, zeroX, x.type)
-        val yRange = y.range.takeIf { respectExplicitRange } ?: yr.range().padded(padY, zeroY, y.type)
-        return xRange to yRange
+        return axes.mapValues { (id, axis) ->
+            val f = fits.getValue(id)
+            axis.range.takeIf { respectExplicitRange } ?: f.extent.range().padded(f.pad, f.zero, axis.type)
+        }
     }
 
     private class Extent {
@@ -714,6 +759,59 @@ private fun validAxisTicks(axis: JsonObject, type: PlotAxisType, categoryLabels:
     return null
 }
 
+/** The layout key of axis [id]: xaxis for x, yaxis2 for y2. */
+internal fun axisLayoutKey(id: String): String = id.take(1) + "axis" + id.drop(1)
+
+private val AXIS_SIDES = mapOf('x' to setOf("bottom", "top"), 'y' to setOf("left", "right"))
+
+/**
+ * Why the axes' arrangement can't be drawn natively, or null. Every axis but the main x and y must overlay one of
+ * them for now; separate subplot panels fall back.
+ */
+private fun axisStructureReason(layout: JsonObject, ids: List<String>): String? {
+    for (id in ids) {
+        val axis = layout.obj(axisLayoutKey(id)) ?: continue
+        val letter = id[0]
+        val counter = if (letter == 'x') 'y' else 'x'
+        val overlayingElement = axis.get("overlaying")?.takeUnless(JsonElement::isJsonNull)
+        if (overlayingElement != null) {
+            val target = overlayingElement.asStringOrNull()
+            if (id == "x" || id == "y" || target == null || target == id || target[0] != letter || target !in ids) {
+                return "This axis overlay is not supported."
+            }
+            if (layout.obj(axisLayoutKey(target))?.get("overlaying")?.let(::nonEmpty) == true) {
+                return "An axis cannot overlay an overlaying axis."
+            }
+        } else if (id != "x" && id != "y") {
+            return "Subplots are not supported."
+        }
+        axis.get("side")?.takeUnless(JsonElement::isJsonNull)?.let { side ->
+            if (side.asStringOrNull() !in AXIS_SIDES.getValue(letter)) return "This axis side is not supported."
+        }
+        axis.get("anchor")?.takeUnless(JsonElement::isJsonNull)?.let { anchor ->
+            val value = anchor.asStringOrNull()
+            if (value != "free" && (value == null || value[0] != counter || value !in ids)) return "This axis anchor is not supported."
+        }
+        axis.get("position")?.takeUnless(JsonElement::isJsonNull)?.let { position ->
+            if (position.asDoubleOrNull()?.let { it in 0.0..1.0 } != true) return "Axis positions must be between 0 and 1."
+        }
+        axis.get("domain")?.takeUnless(JsonElement::isJsonNull)?.let { domain ->
+            val values = domain.takeIf(JsonElement::isJsonArray)?.asJsonArray?.map { it.asDoubleOrNull() }
+            if (values == null || values.size != 2 || values.any { it == null || it !in 0.0..1.0 } || values[0]!! >= values[1]!!) {
+                return "Axis domains must be two increasing fractions."
+            }
+        }
+        if (axis.has("showgrid") && axis.get("showgrid")?.asBooleanOrNull() == null) return "Axis showgrid must be boolean."
+        if (axis.get("autoshift")?.asBooleanOrNull() == true || axis.get("shift")?.asDoubleOrNull()?.let { it != 0.0 } == true) {
+            return "Shifted axes are not supported."
+        }
+        if (id != "x" && id != "y" && (nonEmpty(axis.get("scaleanchor")) || nonEmpty(axis.get("constrain")))) {
+            return "Fixed-aspect extra axes are not supported."
+        }
+    }
+    return null
+}
+
 private fun supportedEqualAspect(layout: JsonObject): Boolean? {
     val x = layout.obj("xaxis") ?: JsonObject()
     val y = layout.obj("yaxis") ?: JsonObject()
@@ -1082,33 +1180,49 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     if (nonEmpty(layout.get("hoverlabel"))) return "Custom hover-label styling is not supported."
     if (figure.get("frames")?.let { it.isJsonArray && it.asJsonArray.size() > 0 } == true) return "Animation frames are not supported."
     UNSUPPORTED_LAYOUT.firstOrNull { nonEmpty(layout.get(it)) }?.let { return "Layout '$it' is not supported." }
-    if (layout.keySet().any { Regex("""[xy]axis\d+""").matches(it) }) return "Multiple axes are not supported."
+    val axisIds = mutableListOf("x", "y")
+    for (key in layout.keySet()) {
+        val match = Regex("""([xy])axis(\d+)""").matchEntire(key) ?: continue
+        if (!Regex("""[2-9]|[1-9]\d+""").matches(match.groupValues[2])) return "Axis '$key' is not supported."
+        if (layout.get(key)?.isJsonObject != true) return "Axis '$key' must be an object."
+        axisIds += match.groupValues[1] + match.groupValues[2]
+    }
+    for (trace in traces) {
+        for (letter in listOf("x", "y")) {
+            val element = trace.get("${letter}axis")?.takeUnless(JsonElement::isJsonNull) ?: continue
+            val id = element.asStringOrNull()?.takeIf { it.startsWith(letter) } ?: return "Trace axis references must be axis ids."
+            if (id !in axisIds) return "A trace refers to an axis the layout does not define."
+        }
+    }
+    axisStructureReason(layout, axisIds)?.let { return it }
     val dragmode = layout.str("dragmode")
     if (layout.has("dragmode") && !layout.get("dragmode").isJsonNull &&
         (dragmode == null || dragmode !in setOf("zoom", "pan"))
     ) return "This drag mode is not supported."
-    fun axisData(axis: String): List<Values> = traces.mapNotNull { trace ->
-        trace.get(axis)?.let(Values::of)
-            ?: if (axis == "x" && trace.str("type") == "box" && !trace.has("x")) {
+    fun axisData(id: String): List<Values> = traces.mapNotNull { trace ->
+        val letter = id.take(1)
+        if ((trace.str("${letter}axis") ?: letter) != id) return@mapNotNull null
+        trace.get(letter)?.let(Values::of)
+            ?: if (letter == "x" && trace.str("type") == "box" && !trace.has("x")) {
                 Values.ofStrings(listOf(boxName(trace, traces.indexOf(trace))))
             } else null
     }
-    val xData = axisData("x")
-    val yData = axisData("y")
-    val xTypeForAspect = axisType(layout.obj("xaxis") ?: JsonObject(), xData)
-    val yTypeForAspect = axisType(layout.obj("yaxis") ?: JsonObject(), yData)
+    val axisValues = axisIds.associateWith(::axisData)
+    val axisTypes = axisIds.associateWith { id -> axisType(layout.obj(axisLayoutKey(id)) ?: JsonObject(), axisValues.getValue(id)) }
+    val xTypeForAspect = axisTypes.getValue("x")
+    val yTypeForAspect = axisTypes.getValue("y")
     if (supportedEqualAspect(layout) == null) return "This fixed-aspect axis configuration is not supported."
     if (supportedEqualAspect(layout) == true &&
-        (xTypeForAspect != PlotAxisType.Linear || yTypeForAspect != PlotAxisType.Linear)
-    ) return "Fixed-aspect axes need linear numeric data."
-    for (axisName in listOf("xaxis", "yaxis")) {
-        val axis = layout.obj(axisName) ?: continue
+        (xTypeForAspect != PlotAxisType.Linear || yTypeForAspect != PlotAxisType.Linear || axisIds.size > 2)
+    ) return "Fixed-aspect axes need linear numeric data on one pair of axes."
+    for (id in axisIds) {
+        val axis = layout.obj(axisLayoutKey(id)) ?: continue
         if (nonEmpty(axis.get("matches"))) return "Linked axes are not supported."
         if (axis.has("fixedrange") && axis.get("fixedrange")?.asBooleanOrNull() == null) {
             return "Axis fixedrange must be boolean."
         }
-        val type = if (axisName == "xaxis") xTypeForAspect else yTypeForAspect
-        val axisLabels = categories(axis, if (axisName == "xaxis") xData else yData)
+        val type = axisTypes.getValue(id)
+        val axisLabels = categories(axis, axisValues.getValue(id))
         validAxisTicks(axis, type, axisLabels)?.let { return it }
         if (nonEmpty(axis.get("rangeselector")) || nonEmpty(axis.get("rangeslider"))) return "Axis range controls are not supported."
         if (nonEmpty(axis.get("uirevision"))) return "Independent axis revisions are not supported."
@@ -1165,10 +1279,11 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     if (heatmapTraces.size > 1 && (sharedColorAxis == null || heatmapTraces.any { it.str("coloraxis") != sharedColorAxis })) {
         return "Multiple heatmaps need one shared color axis."
     }
-    val decorationAxes = if ("pie" in types) null else mapOf(
-        "x" to PlotRefAxis(xTypeForAspect, if (xTypeForAspect == PlotAxisType.Category) categories(layout.obj("xaxis") ?: JsonObject(), xData) else emptyList()),
-        "y" to PlotRefAxis(yTypeForAspect, if (yTypeForAspect == PlotAxisType.Category) categories(layout.obj("yaxis") ?: JsonObject(), yData) else emptyList()),
-    )
+    if ("pie" in types && axisIds.size > 2) return "Pie charts cannot be combined with extra axes."
+    val decorationAxes = if ("pie" in types) null else axisIds.associateWith { id ->
+        val type = axisTypes.getValue(id)
+        PlotRefAxis(type, if (type == PlotAxisType.Category) categories(layout.obj(axisLayoutKey(id)) ?: JsonObject(), axisValues.getValue(id)) else emptyList())
+    }
     readPlotDecorations(layout, decorationAxes).first?.let { return it }
     if ("pie" in types && hoverMode !in setOf(PlotHoverMode.Closest, PlotHoverMode.Off)) return "Shared hover modes are not supported for pie charts."
     if (hoverMode != PlotHoverMode.Closest && hoverMode != PlotHoverMode.Off && types.any { it == "box" || it == "heatmap" }) {
@@ -1176,14 +1291,13 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     }
     val barOrientations = mutableSetOf<String>()
     for ((trace, type) in traces.zip(types)) {
-        if ((trace.str("xaxis") ?: "x") != "x" || (trace.str("yaxis") ?: "y") != "y") return "Additional trace axes are not supported."
         if (trace.has("coloraxis") && !trace.get("coloraxis").isJsonNull && trace.str("coloraxis") == null) {
             return "Trace coloraxis must be a string."
         }
         if (nonEmpty(trace.get("opacity"))) return "Trace-wide opacity is not supported for '$type' traces."
         for (key in listOf("error_x", "error_y")) {
             errorBarReason(trace.obj(key), key, type, tracePointCount(trace))?.let { return it }
-            val axisType = if (key == "error_x") xTypeForAspect else yTypeForAspect
+            val axisType = axisTypes.getValue(if (key == "error_x") trace.str("xaxis") ?: "x" else trace.str("yaxis") ?: "y")
             if (axisType == PlotAxisType.Category && trace.obj(key)?.get("visible")?.asBooleanOrNull() != false &&
                 trace.obj(key)?.let(::nonEmpty) == true
             ) return "Error bars cannot use category axes."
@@ -1494,27 +1608,32 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val type = trace.str("type") ?: "scatter"
         return (type == "bar" && trace.str("orientation") == "h") || (type == "histogram" && trace.has("y") && !trace.has("x"))
     }
-    val xRaw = mutableListOf<Values>()
-    val yRaw = mutableListOf<Values>()
-    for (trace in traces) {
-        trace.get("x")?.let { xRaw += Values.of(it) }
-        trace.get("y")?.let { yRaw += Values.of(it) }
-        // A box with no x sits at its name (or x0) on a category axis.
-        if ((trace.str("type") == "box") && !trace.has("x")) xRaw += Values.ofStrings(listOf(boxName(trace, traces.indexOf(trace))))
+    fun xAxisOf(trace: JsonObject): String = trace.str("xaxis") ?: "x"
+    fun yAxisOf(trace: JsonObject): String = trace.str("yaxis") ?: "y"
+    val axisIds = listOf("x", "y") + layout.keySet().mapNotNull { key ->
+        Regex("""([xy])axis(\d+)""").matchEntire(key)?.let { it.groupValues[1] + it.groupValues[2] }
     }
-    val xLayout = layout.obj("xaxis") ?: JsonObject()
-    val yLayout = layout.obj("yaxis") ?: JsonObject()
-    val xType = axisType(xLayout, xRaw)
-    val yType = axisType(yLayout, yRaw)
-    val xCategories = if (xType == PlotAxisType.Category) categories(xLayout, xRaw) else emptyList()
-    val yCategories = if (yType == PlotAxisType.Category) categories(yLayout, yRaw) else emptyList()
-    fun coordinates(values: Values, type: PlotAxisType, categories: List<String>): DoubleArray {
-        val index = if (type == PlotAxisType.Category) categories.withIndex().associate { it.value to it.index.toDouble() } else emptyMap()
+    val raw = axisIds.associateWith { mutableListOf<Values>() }
+    for (trace in traces) {
+        trace.get("x")?.let { raw.getValue(xAxisOf(trace)) += Values.of(it) }
+        trace.get("y")?.let { raw.getValue(yAxisOf(trace)) += Values.of(it) }
+        // A box with no x sits at its name (or x0) on a category axis.
+        if ((trace.str("type") == "box") && !trace.has("x")) raw.getValue(xAxisOf(trace)) += Values.ofStrings(listOf(boxName(trace, traces.indexOf(trace))))
+    }
+    val axisLayouts = axisIds.associateWith { layout.obj(axisLayoutKey(it)) ?: JsonObject() }
+    val axisTypes = axisIds.associateWith { axisType(axisLayouts.getValue(it), raw.getValue(it)) }
+    val axisCategories = axisIds.associateWith { id ->
+        if (axisTypes.getValue(id) == PlotAxisType.Category) categories(axisLayouts.getValue(id), raw.getValue(id)) else emptyList()
+    }
+    val xType = axisTypes.getValue("x")
+    fun coordinates(values: Values, id: String): DoubleArray {
+        val type = axisTypes.getValue(id)
+        val index = if (type == PlotAxisType.Category) axisCategories.getValue(id).withIndex().associate { it.value to it.index.toDouble() } else emptyMap()
         return DoubleArray(values.size) { i -> coordinate(values, i, type, index) }
     }
-    fun xs(trace: JsonObject, count: Int): DoubleArray = trace.get("x")?.let { coordinates(Values.of(it), xType, xCategories) }
+    fun xs(trace: JsonObject, count: Int): DoubleArray = trace.get("x")?.let { coordinates(Values.of(it), xAxisOf(trace)) }
         ?: DoubleArray(count) { (trace.get("x0")?.asDoubleOrNull() ?: 0.0) + it * (trace.get("dx")?.asDoubleOrNull() ?: 1.0) }
-    fun ys(trace: JsonObject, count: Int): DoubleArray = trace.get("y")?.let { coordinates(Values.of(it), yType, yCategories) }
+    fun ys(trace: JsonObject, count: Int): DoubleArray = trace.get("y")?.let { coordinates(Values.of(it), yAxisOf(trace)) }
         ?: DoubleArray(count) { (trace.get("y0")?.asDoubleOrNull() ?: 0.0) + it * (trace.get("dy")?.asDoubleOrNull() ?: 1.0) }
 
     val sequential = template?.obj("layout")?.obj("colorscale")?.get("sequential")?.let(::colorScaleOf) ?: PlotColorScale.PLASMA
@@ -1548,6 +1667,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         val legend = trace.get("showlegend")?.asBooleanOrNull() ?: true
         val hidden = trace.str("visible") == "legendonly"
         if (trace.get("visible")?.asBooleanOrNull() == false) return@forEachIndexed
+        val before = read.size
         val marker = trace.obj("marker")
         val line = trace.obj("line")
         val markerColorValues = marker?.get("color")?.takeIf { !it.isJsonPrimitive }?.let(Values::of)
@@ -1630,7 +1750,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             }
             "histogram" -> {
                 val horizontal = trace.has("y")
-                val axisType = if (horizontal) yType else xType
+                val axisType = axisTypes.getValue(if (horizontal) yAxisOf(trace) else xAxisOf(trace))
                 val raw = if (horizontal) ys(trace, 0) else xs(trace, 0)
                 val (positions, counts, width) = histogram(raw, axisType, trace)
                 read += BarTrace(name, base, legend, hidden, horizontal, positions, counts, null, null, binWidth = width)
@@ -1638,7 +1758,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             }
             "box" -> {
                 val y = ys(trace, 0)
-                val x = if (trace.has("x")) xs(trace, y.size) else DoubleArray(y.size) { xCategories.indexOf(boxName(trace, index)).toDouble() }
+                val x = if (trace.has("x")) xs(trace, y.size) else DoubleArray(y.size) { axisCategories.getValue(xAxisOf(trace)).indexOf(boxName(trace, index)).toDouble() }
                 val groups = (0 until min(x.size, y.size)).filter { !y[it].isNaN() && !x[it].isNaN() }.groupBy { x[it] }
                 val boxes = groups.map { (position, rows) -> boxStats(position, DoubleArray(rows.size) { y[rows[it]] }) }
                 read += BoxTrace(name, base, legend, hidden, boxes).also { it.hover = hoverConfig(trace) }
@@ -1670,10 +1790,17 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
                 }
             }
         }
+        read.lastOrNull()?.takeIf { read.size > before }?.let {
+            it.xAxis = xAxisOf(trace)
+            it.yAxis = yAxisOf(trace)
+        }
     }
     if (read.isEmpty()) return null
 
-    fun axis(json: JsonObject, type: PlotAxisType, categories: List<String>): PlotAxis {
+    fun axis(id: String): PlotAxis {
+        val json = axisLayouts.getValue(id)
+        val type = axisTypes.getValue(id)
+        val categories = axisCategories.getValue(id)
         val reversed = json.str("autorange") == "reversed"
         val range = json.get("range")?.takeIf(JsonElement::isJsonArray)?.asJsonArray?.takeIf { it.size() == 2 && json.get("autorange")?.asBooleanOrNull() != true }
             ?.let { r ->
@@ -1698,17 +1825,31 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             json.str("tickformat"),
             json.str("tickprefix").orEmpty(),
             json.str("ticksuffix").orEmpty(),
+            id = id,
+            domain = json.get("domain")?.takeIf(JsonElement::isJsonArray)?.asJsonArray
+                ?.let { (it[0].asDoubleOrNull() ?: 0.0)..(it[1].asDoubleOrNull() ?: 1.0) } ?: 0.0..1.0,
+            side = json.str("side") ?: if (id.startsWith("x")) "bottom" else "left",
+            overlaying = json.str("overlaying"),
+            anchor = json.str("anchor").let { anchor ->
+                when (anchor) {
+                    "free" -> null
+                    null -> if (id.startsWith("x")) "y" else "x"
+                    else -> anchor
+                }
+            },
+            position = json.get("position")?.asDoubleOrNull() ?: 0.0,
+            showGrid = json.get("showgrid")?.asBooleanOrNull() ?: (json.str("overlaying") == null),
         )
     }
     val legendTraces = read.count { it.showLegend && it !is HeatmapTrace }
     val decorations = readPlotDecorations(
         layout,
-        mapOf("x" to PlotRefAxis(xType, xCategories), "y" to PlotRefAxis(yType, yCategories)),
+        axisIds.associateWith { PlotRefAxis(axisTypes.getValue(it), axisCategories.getValue(it)) },
     ).second ?: return null
     return PlotFigure(
         title,
-        axis(xLayout, xType, xCategories),
-        axis(yLayout, yType, yCategories),
+        axis("x"),
+        axis("y"),
         read,
         showLegendSetting ?: (legendTraces > 1),
         layout.get("height")?.asDoubleOrNull()?.toInt(),
@@ -1728,6 +1869,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         equalAspect = supportedEqualAspect(layout) == true,
         shapes = decorations.shapes,
         annotations = decorations.annotations,
+        extraAxes = axisIds.drop(2).map(::axis),
     ).also { plot -> plot.arrange(plot.traces.indices.filter { plot.traces[it].hidden }.toSet()) }
 }
 

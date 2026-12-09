@@ -31,9 +31,12 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   scatter marker sizing/symbols/opacity, and scatter error bars, with explicit fallback for unsupported combinations.
   **Batch 103** implements G51: expanded scatter click/box/lasso selection with source trace/point identities,
   add/remove/clear behavior, and selected-point styling; widget callbacks remain out of scope. The tablet UI was not
-  checked for batches 100–103, and current local changes have no matching CI run. **Next: choose a scoped G53/G55
-  follow-up or assess G54** after these interaction and state contracts. Widget callbacks and eventual library
-  extraction remain separate scopes.
+  checked for batches 100–103. G53 is delivered in parts: **batch 104** draws shapes (reference lines and regions)
+  and annotations natively; **batch 105** draws secondary and free overlaying axes with per-axis ranges, grouping,
+  gestures and hover. Subplots/facets (106) and range slider/selector (107) follow; anything not yet drawn keeps
+  plotly.js with a reason. The tablet UI was not checked for 104–105, and current local changes have no matching CI
+  run. **Next: finish G53 parts 106–107**, then a G55 follow-up or G54 assessment. Widget callbacks and eventual
+  library extraction remain separate scopes.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was

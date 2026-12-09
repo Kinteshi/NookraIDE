@@ -92,7 +92,17 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /** The part of the data the chart shows; null fields follow autorange. */
-internal data class PlotView(val x: ClosedFloatingPointRange<Double>, val y: ClosedFloatingPointRange<Double>)
+/** The ranges the user has zoomed or panned to, by axis id. */
+internal data class PlotView(val ranges: Map<String, ClosedFloatingPointRange<Double>>) {
+    constructor(x: ClosedFloatingPointRange<Double>, y: ClosedFloatingPointRange<Double>) : this(mapOf("x" to x, "y" to y))
+
+    val x: ClosedFloatingPointRange<Double> get() = ranges.getValue("x")
+    val y: ClosedFloatingPointRange<Double> get() = ranges.getValue("y")
+
+    /** The range of every axis of [auto], taking this view's where it has one. */
+    fun over(auto: Map<String, ClosedFloatingPointRange<Double>>): Map<String, ClosedFloatingPointRange<Double>> =
+        auto.mapValues { (id, range) -> ranges[id] ?: range }
+}
 
 internal data class PlotPointIdentity(val traceKey: String, val pointIndex: Int)
 
@@ -164,27 +174,21 @@ internal class PlotlyInteractionState {
     }
 
     fun autoscale(figure: PlotFigure) {
-        val initial = figure.autoRange(hidden)
-        val data = figure.autoRange(hidden, respectExplicitRange = false)
-        view = PlotView(
-            if (figure.x.fixedRange) initial.first else data.first,
-            if (figure.y.fixedRange) initial.second else data.second,
-        )
+        val initial = figure.autoRanges(hidden)
+        val data = figure.autoRanges(hidden, respectExplicitRange = false)
+        view = PlotView(initial.mapValues { (id, range) -> if (figure.axis(id).fixedRange) range else data.getValue(id) })
     }
 
     fun zoomBy(factor: Double, figure: PlotFigure) {
-        val home = figure.autoRange(hidden)
-        val current = view ?: PlotView(home.first, home.second)
+        val home = figure.autoRanges(hidden)
+        val current = view?.over(home) ?: home
         fun scale(range: ClosedFloatingPointRange<Double>, homeRange: ClosedFloatingPointRange<Double>): ClosedFloatingPointRange<Double> {
             val span = ((range.endInclusive - range.start) / factor)
                 .coerceIn((homeRange.endInclusive - homeRange.start).coerceAtLeast(1e-300) * 1e-9, (homeRange.endInclusive - homeRange.start).coerceAtLeast(1e-300) * 1e3)
             val middle = (range.start + range.endInclusive) / 2
             return (middle - span / 2)..(middle + span / 2)
         }
-        view = PlotView(
-            if (figure.x.fixedRange) current.x else scale(current.x, home.first),
-            if (figure.y.fixedRange) current.y else scale(current.y, home.second),
-        )
+        view = PlotView(current.mapValues { (id, range) -> if (figure.axis(id).fixedRange) range else scale(range, home.getValue(id)) })
     }
 
     private fun traceStateKeys(raw: JsonObject): List<String> {
@@ -267,11 +271,73 @@ private class PlotGeometry {
     var y = 0.0..1.0
     var xReversed = false
     var yReversed = false
+    var xAxis = "x"
+    var yAxis = "y"
 
     fun px(v: Double): Float = (area.left + (if (xReversed) x.endInclusive - v else v - x.start) / (x.endInclusive - x.start) * area.width).toFloat()
     fun py(v: Double): Float = (area.bottom - (if (yReversed) y.endInclusive - v else v - y.start) / (y.endInclusive - y.start) * area.height).toFloat()
     fun dataX(p: Float): Double = (p - area.left) / area.width.toDouble() * (x.endInclusive - x.start).let { if (xReversed) -it else it } + (if (xReversed) x.endInclusive else x.start)
     fun dataY(p: Float): Double = (area.bottom - p) / area.height.toDouble() * (y.endInclusive - y.start).let { if (yReversed) -it else it } + (if (yReversed) y.endInclusive else y.start)
+}
+
+/**
+ * Where every axis sits on the canvas for the last frame drawn: its pixel span (left to right for x, top to bottom
+ * for y) and range, and a [PlotGeometry] for each pair of axes. [main] is the x/y pair, which a pie also uses.
+ */
+private class PlotPanels {
+    val main = PlotGeometry()
+    private val spans = HashMap<String, Pair<Float, Float>>()
+    private val ranges = HashMap<String, ClosedFloatingPointRange<Double>>()
+    private val reversed = HashMap<String, Boolean>()
+    private val pairs = HashMap<Pair<String, String>, PlotGeometry>()
+    /** The pairs of axes that make up a panel: those traces use and each axis with its anchor. */
+    var panelPairs: List<Pair<String, String>> = listOf("x" to "y")
+        private set
+
+    fun update(
+        figure: PlotFigure,
+        spans: Map<String, Pair<Float, Float>>,
+        ranges: Map<String, ClosedFloatingPointRange<Double>>,
+    ) {
+        this.spans.clear()
+        this.spans.putAll(spans)
+        this.ranges.clear()
+        this.ranges.putAll(ranges)
+        reversed.clear()
+        figure.axes.forEach { (id, axis) -> reversed[id] = axis.reversed }
+        pairs.clear()
+        fill(main, "x", "y")
+        panelPairs = buildList {
+            add("x" to "y")
+            figure.traces.forEach { add(it.xAxis to it.yAxis) }
+            figure.axes.values.forEach { axis ->
+                val anchor = axis.anchor ?: if (axis.horizontal) "y" else "x"
+                add(if (axis.horizontal) axis.id to anchor else anchor to axis.id)
+            }
+        }.distinct()
+    }
+
+    private fun fill(g: PlotGeometry, x: String, y: String) {
+        val xs = spans[x] ?: spans["x"] ?: (0f to 1f)
+        val ys = spans[y] ?: spans["y"] ?: (0f to 1f)
+        g.area = Rect(xs.first, ys.first, xs.second, ys.second)
+        g.x = ranges[x] ?: ranges["x"] ?: 0.0..1.0
+        g.y = ranges[y] ?: ranges["y"] ?: 0.0..1.0
+        g.xReversed = reversed[x] ?: false
+        g.yReversed = reversed[y] ?: false
+        g.xAxis = x
+        g.yAxis = y
+    }
+
+    fun pair(x: String, y: String): PlotGeometry =
+        if (x == "x" && y == "y") main else pairs.getOrPut(x to y) { PlotGeometry().also { fill(it, x, y) } }
+
+    fun of(trace: PlotTrace): PlotGeometry = pair(trace.xAxis, trace.yAxis)
+
+    /** The panels under [at]: a gesture there moves all of their axes, as plotly.js moves overlaid axes together. */
+    fun under(at: Offset): List<PlotGeometry> = panelPairs.map { pair(it.first, it.second) }.filter { it.area.contains(at) }
+
+    fun span(id: String): Pair<Float, Float>? = spans[id]
 }
 
 internal fun equalAspectArea(
@@ -341,13 +407,13 @@ internal fun PlotlyChart(
     val view = state.view
     SideEffect { state.updateFigure(raw, figure) }
     var hover by remember { mutableStateOf<PlotHover?>(null) }
-    val geometry = remember { PlotGeometry() }
+    val panels = remember { PlotPanels() }
     val pie = figure.pie
     val auto = remember(figure, hidden) {
         figure.arrange(hidden)
-        figure.autoRange(hidden)
+        figure.autoRanges(hidden)
     }
-    val heatBitmaps = remember(figure) { HashMap<Pair<Boolean, Boolean>, ImageBitmap>() }
+    val heatBitmaps = remember(figure) { HashMap<Pair<HeatmapTrace, Pair<Boolean, Boolean>>, ImageBitmap>() }
     val style = TextStyle(fontSize = 11.sp, color = colors.onSurfaceVariant)
     val tooltipStyle = TextStyle(fontSize = 12.sp, color = colors.onSurface)
     val description = remember(figure) {
@@ -361,37 +427,57 @@ internal fun PlotlyChart(
         }
     }
 
+    /**
+     * Gives every axis of the panels under [at] a new range from [change] (axis, its geometry, current range).
+     * Off the plot, such as over tick labels, the main panel moves unless [strict]. Fixed-range axes keep theirs.
+     */
+    fun moveAxes(
+        at: Offset,
+        strict: Boolean = false,
+        change: (axis: String, horizontal: Boolean, g: PlotGeometry, range: ClosedFloatingPointRange<Double>) -> ClosedFloatingPointRange<Double>,
+    ) {
+        val targets = panels.under(at).ifEmpty { if (strict) return else listOf(panels.main) }
+        val ranges = (state.view?.over(auto) ?: auto).toMutableMap()
+        val moved = HashSet<String>()
+        for (g in targets) {
+            for ((id, horizontal) in listOf(g.xAxis to true, g.yAxis to false)) {
+                if (!moved.add(id) || figure.axis(id).fixedRange) continue
+                ranges[id] = change(id, horizontal, g, ranges[id] ?: continue)
+            }
+        }
+        state.view = PlotView(ranges)
+    }
     fun zoomAround(factorX: Double, factorY: Double, centre: Offset) {
-        val current = state.view ?: PlotView(auto.first, auto.second)
-        val cx = geometry.dataX(centre.x)
-        val cy = geometry.dataY(centre.y)
         // Held between a billionth and a thousand times the autorange span, so the axes stay finite and drawable.
-        fun scale(r: ClosedFloatingPointRange<Double>, home: ClosedFloatingPointRange<Double>, c: Double, f: Double): ClosedFloatingPointRange<Double> {
+        moveAxes(centre) { id, horizontal, g, r ->
+            val home = auto.getValue(id)
+            val c = if (horizontal) g.dataX(centre.x) else g.dataY(centre.y)
+            val f = if (horizontal) factorX else factorY
             val homeSpan = (home.endInclusive - home.start).coerceAtLeast(1e-300)
             val span = ((r.endInclusive - r.start) / f).coerceIn(homeSpan * 1e-9, homeSpan * 1e3)
             val ratio = if (r.endInclusive > r.start) (c - r.start) / (r.endInclusive - r.start) else 0.5
             val start = c - span * ratio
-            return start..(start + span)
+            start..(start + span)
         }
-        state.view = PlotView(
-            if (figure.x.fixedRange) current.x else scale(current.x, auto.first, cx, factorX),
-            if (figure.y.fixedRange) current.y else scale(current.y, auto.second, cy, factorY),
-        )
     }
-    fun panBy(dx: Float, dy: Float) {
-        val current = state.view ?: return
-        val sx = (current.x.endInclusive - current.x.start) / geometry.area.width * (if (geometry.xReversed) -1 else 1)
-        val sy = (current.y.endInclusive - current.y.start) / geometry.area.height * (if (geometry.yReversed) -1 else 1)
-        state.view = PlotView(
-            if (figure.x.fixedRange) current.x else (current.x.start - dx * sx)..(current.x.endInclusive - dx * sx),
-            if (figure.y.fixedRange) current.y else (current.y.start + dy * sy)..(current.y.endInclusive + dy * sy),
-        )
+    fun panBy(dx: Float, dy: Float, at: Offset) {
+        if (state.view == null) return
+        moveAxes(at) { _, horizontal, g, r ->
+            if (horizontal) {
+                val sx = (r.endInclusive - r.start) / g.area.width * (if (g.xReversed) -1 else 1)
+                (r.start - dx * sx)..(r.endInclusive - dx * sx)
+            } else {
+                val sy = (r.endInclusive - r.start) / g.area.height * (if (g.yReversed) -1 else 1)
+                (r.start + dy * sy)..(r.endInclusive + dy * sy)
+            }
+        }
     }
 
     fun selectablePoints(): List<PlotSelectionPoint> = buildList {
         figure.traces.forEachIndexed { index, trace ->
             if (index in hidden || trace !is LineTrace || !trace.markers) return@forEachIndexed
             val key = state.traceKey(trace.sourceIndex) ?: return@forEachIndexed
+            val geometry = panels.of(trace)
             trace.xs.indices.forEach { pointIndex ->
                 val x = trace.xs[pointIndex]
                 val y = trace.ys[pointIndex]
@@ -431,7 +517,7 @@ internal fun PlotlyChart(
                                             state.applySelection(point?.let(::setOf).orEmpty())
                                         }
                                     }
-                                    hover = hitTest(figure, hidden, geometry, at, reach)
+                                    hover = hitTest(figure, hidden, panels, at, reach)
                                 }
                             },
                             onDoubleTap = { if (state.interactive) { state.resetView(); hover = null } },
@@ -457,7 +543,7 @@ internal fun PlotlyChart(
                                         event.changes.forEach { it.consume() }
                                     }
                                     PointerEventType.Move -> if (state.interactive && (change.type == PointerType.Mouse || change.type == PointerType.Stylus)) {
-                                        if (!change.pressed) hover = hitTest(figure, hidden, geometry, change.position, reach)
+                                        if (!change.pressed) hover = hitTest(figure, hidden, panels, change.position, reach)
                                     }
                                     PointerEventType.Exit -> if (change.type == PointerType.Mouse || change.type == PointerType.Stylus) hover = null
                                     else -> Unit
@@ -543,16 +629,18 @@ internal fun PlotlyChart(
                                     max(down.position.x, end.x),
                                     max(down.position.y, end.y),
                                 )
-                                if (rect.width >= 8f && rect.height >= 8f && geometry.area.contains(rect.center)) {
-                                    val x1 = geometry.dataX(rect.left.coerceIn(geometry.area.left, geometry.area.right))
-                                    val x2 = geometry.dataX(rect.right.coerceIn(geometry.area.left, geometry.area.right))
-                                    val y1 = geometry.dataY(rect.bottom.coerceIn(geometry.area.top, geometry.area.bottom))
-                                    val y2 = geometry.dataY(rect.top.coerceIn(geometry.area.top, geometry.area.bottom))
-                                    val current = view ?: PlotView(auto.first, auto.second)
-                                    state.view = PlotView(
-                                        if (figure.x.fixedRange) current.x else min(x1, x2)..max(x1, x2),
-                                        if (figure.y.fixedRange) current.y else min(y1, y2)..max(y1, y2),
-                                    )
+                                if (rect.width >= 8f && rect.height >= 8f) {
+                                    moveAxes(rect.center, strict = true) { _, horizontal, g, _ ->
+                                        if (horizontal) {
+                                            val x1 = g.dataX(rect.left.coerceIn(g.area.left, g.area.right))
+                                            val x2 = g.dataX(rect.right.coerceIn(g.area.left, g.area.right))
+                                            min(x1, x2)..max(x1, x2)
+                                        } else {
+                                            val y1 = g.dataY(rect.bottom.coerceIn(g.area.top, g.area.bottom))
+                                            val y2 = g.dataY(rect.top.coerceIn(g.area.top, g.area.bottom))
+                                            min(y1, y2)..max(y1, y2)
+                                        }
+                                    }
                                 }
                                 selectionGesture = null
                             } else {
@@ -563,13 +651,13 @@ internal fun PlotlyChart(
                                         val zoom = event.calculateZoom()
                                         val pan = event.calculatePan()
                                         if (zoom != 1f) zoomAround(zoom.toDouble(), zoom.toDouble(), event.calculateCentroid())
-                                        if (pan != Offset.Zero && state.view != null) panBy(pan.x, pan.y)
+                                        if (pan != Offset.Zero && state.view != null) panBy(pan.x, pan.y, event.calculateCentroid())
                                         event.changes.forEach { if (it.positionChanged()) it.consume() }
                                     } else if (fingers == 1 && (state.view != null || mode == PlotInteractionMode.Pan)) {
                                         val pan = event.calculatePan()
                                         if (pan != Offset.Zero) {
-                                            if (state.view == null) state.view = PlotView(auto.first, auto.second)
-                                            panBy(pan.x, pan.y)
+                                            if (state.view == null) state.view = PlotView(auto)
+                                            panBy(pan.x, pan.y, down.position)
                                             event.changes.forEach { it.consume() }
                                         }
                                     }
@@ -580,14 +668,13 @@ internal fun PlotlyChart(
             ) {
                 if (pie != null) {
                     val paper = Rect(8.dp.toPx(), 8.dp.toPx(), size.width - 8.dp.toPx(), size.height - 8.dp.toPx())
-                    drawShapes(figure.shapes, below = true, geometry, paper, colors.onSurface)
-                    drawPie(pie, hidden, geometry, measurer, style, figure.textPolicy, colors.onSurface)
-                    drawShapes(figure.shapes, below = false, geometry, paper, colors.onSurface)
-                    drawAnnotations(figure.annotations, geometry, paper, measurer, style, colors.onSurface)
+                    drawShapes(figure.shapes, below = true, panels, paper, colors.onSurface)
+                    drawPie(pie, hidden, panels.main, measurer, style, figure.textPolicy, colors.onSurface)
+                    drawShapes(figure.shapes, below = false, panels, paper, colors.onSurface)
+                    drawAnnotations(figure.annotations, panels, paper, measurer, style, colors.onSurface)
                 } else {
-                    val shown = view ?: PlotView(auto.first, auto.second)
                     drawCartesian(
-                        figure, hidden, shown, geometry, measurer, style,
+                        figure, hidden, view?.over(auto) ?: auto, panels, measurer, style,
                         colors.outlineVariant, colors.onSurfaceVariant, colors.onSurface, heatBitmaps,
                         state.selectedPoints, state::traceKey, colors.primary,
                     )
@@ -710,14 +797,14 @@ internal fun PlotlyChartControls(state: PlotlyInteractionState, figure: PlotFigu
 private fun DrawScope.drawCartesian(
     figure: PlotFigure,
     hidden: Set<Int>,
-    view: PlotView,
-    geometry: PlotGeometry,
+    ranges: Map<String, ClosedFloatingPointRange<Double>>,
+    panels: PlotPanels,
     measurer: TextMeasurer,
     style: TextStyle,
     grid: Color,
     axisText: Color,
     labelText: Color,
-    heatBitmaps: HashMap<Pair<Boolean, Boolean>, ImageBitmap>,
+    heatBitmaps: HashMap<Pair<HeatmapTrace, Pair<Boolean, Boolean>>, ImageBitmap>,
     selectedPoints: Set<PlotPointIdentity>,
     traceKey: (Int) -> String?,
     selectionColor: Color,
@@ -725,62 +812,137 @@ private fun DrawScope.drawCartesian(
     val colorbar = figure.traces.filterIndexed { index, trace ->
         index !in hidden && trace is HeatmapTrace && trace.showScale
     }.firstOrNull() as? HeatmapTrace
-    val two = figure.x.type == PlotAxisType.Date
-    val left = 56.dp.toPx() + (if (figure.y.title != null) 16.dp.toPx() else 0f)
-    val bottom = (if (two) 40.dp else 26.dp).toPx() + (if (figure.x.title != null) 16.dp.toPx() else 0f)
-    val right = if (colorbar != null) 64.dp.toPx() else 12.dp.toPx()
-    val fullArea = Rect(left, 8.dp.toPx(), size.width - right, size.height - bottom)
-    if (fullArea.width <= 10 || fullArea.height <= 10) return
-    val area = if (figure.equalAspect) equalAspectArea(fullArea, view.x, view.y) else fullArea
-    geometry.area = area
-    geometry.x = view.x
-    geometry.y = view.y
-    geometry.xReversed = figure.x.reversed
-    geometry.yReversed = figure.y.reversed
+    val axes = figure.axes.values.toList()
+    // How far each axis's tick labels and title reach out from its line.
+    fun thickness(axis: PlotAxis): Float = if (axis.horizontal) {
+        (if (axis.type == PlotAxisType.Date) 40.dp else 26.dp).toPx() + (if (axis.title != null) 16.dp.toPx() else 0f)
+    } else {
+        56.dp.toPx() + (if (axis.title != null) 16.dp.toPx() else 0f)
+    }
+    // Where an axis line sits, as a fraction of the paper from its left or bottom.
+    fun lineFraction(axis: PlotAxis): Double {
+        val anchor = axis.anchor ?: return axis.position
+        val counter = figure.domainAxis(anchor).domain
+        val far = if (axis.horizontal) axis.side == "top" else axis.side == "right"
+        return if (far) counter.endInclusive else counter.start
+    }
+    // Margins leave room for labels outside the paper; an axis inside it (a narrowed domain) needs less.
+    val colorbarRoom = if (colorbar != null) 52.dp.toPx() else 0f
+    var left = 8.dp.toPx()
+    var right = 12.dp.toPx() + colorbarRoom
+    var top = 8.dp.toPx()
+    var bottom = 8.dp.toPx()
+    repeat(3) {
+        val width = size.width - left - right
+        val height = size.height - top - bottom
+        var l = 8.dp.toPx()
+        var r = 12.dp.toPx()
+        var t = 8.dp.toPx()
+        var b = 8.dp.toPx()
+        for (axis in axes) {
+            val f = lineFraction(axis)
+            val need = thickness(axis)
+            when (axis.side) {
+                "left" -> l = max(l, need - (f * width).toFloat())
+                "right" -> r = max(r, need - ((1 - f) * width).toFloat())
+                "top" -> t = max(t, need - ((1 - f) * height).toFloat())
+                else -> b = max(b, need - (f * height).toFloat())
+            }
+        }
+        left = l
+        right = r + colorbarRoom
+        top = t
+        bottom = b
+    }
+    val paper = Rect(left, top, size.width - right, size.height - bottom)
+    if (paper.width <= 10 || paper.height <= 10) return
+    val spans = HashMap<String, Pair<Float, Float>>()
+    for (axis in axes) {
+        val domain = figure.domainAxis(axis.id).domain
+        spans[axis.id] = if (axis.horizontal) {
+            (paper.left + domain.start * paper.width).toFloat() to (paper.left + domain.endInclusive * paper.width).toFloat()
+        } else {
+            (paper.bottom - domain.endInclusive * paper.height).toFloat() to (paper.bottom - domain.start * paper.height).toFloat()
+        }
+    }
+    val xSpan = spans.getValue("x")
+    val ySpan = spans.getValue("y")
+    val fullArea = Rect(xSpan.first, ySpan.first, xSpan.second, ySpan.second)
+    if (figure.equalAspect) {
+        val constrained = equalAspectArea(fullArea, ranges.getValue("x"), ranges.getValue("y"))
+        spans["x"] = constrained.left to constrained.right
+        spans["y"] = constrained.top to constrained.bottom
+    }
+    panels.update(figure, spans, ranges)
+    val geometry = panels.main
+    val area = geometry.area
 
-    // Grid and ticks.
-    val xTicks = plotTicks(figure.x, view.x.start, view.x.endInclusive, area.width, 100.dp.toPx())
-    val yTicks = plotTicks(figure.y, view.y.start, view.y.endInclusive, area.height, 48.dp.toPx())
+    // Grid, ticks and titles, each axis on its line.
     val hairline = 1.dp.toPx()
-    for (tick in xTicks) {
-        val x = geometry.px(tick.value)
-        if (figure.x.type != PlotAxisType.Category) drawLine(grid, Offset(x, area.top), Offset(x, area.bottom), hairline)
-        val text = measurer.measure(tick.label, style)
-        drawText(text, topLeft = Offset(x - text.size.width / 2f, area.bottom + 4.dp.toPx()))
-    }
-    for (tick in yTicks) {
-        val y = geometry.py(tick.value)
-        drawLine(grid, Offset(area.left, y), Offset(area.right, y), hairline)
-        val text = measurer.measure(tick.label, style)
-        drawText(text, topLeft = Offset(area.left - text.size.width - 6.dp.toPx(), y - text.size.height / 2f))
-    }
-    if (view.y.start < 0 && view.y.endInclusive > 0 && figure.y.type == PlotAxisType.Linear) {
-        val y = geometry.py(0.0)
-        drawLine(axisText.copy(alpha = 0.6f), Offset(area.left, y), Offset(area.right, y), hairline * 1.5f)
-    }
-    figure.x.title?.let { title ->
-        val text = measurer.measure(title, style.copy(color = axisText))
-        drawText(text, topLeft = Offset(area.center.x - text.size.width / 2f, size.height - text.size.height))
-    }
-    figure.y.title?.let { title ->
-        val text = measurer.measure(title, style.copy(color = axisText))
-        rotate(-90f, Offset(text.size.height / 2f, area.center.y)) {
-            drawText(text, topLeft = Offset(text.size.height / 2f - text.size.width / 2f, area.center.y - text.size.height / 2f))
+    for (axis in axes) {
+        val range = ranges[axis.id] ?: continue
+        val span = spans.getValue(axis.id)
+        val counter = axis.anchor?.let { spans[figure.domainAxis(it).id] } ?: spans.getValue(if (axis.horizontal) "y" else "x")
+        val g = panels.pair(if (axis.horizontal) axis.id else "x", if (axis.horizontal) "y" else axis.id)
+        val far = axis.side == "top" || axis.side == "right"
+        val line = when {
+            axis.anchor != null && axis.horizontal -> if (far) counter.first else counter.second
+            axis.anchor != null -> if (far) counter.second else counter.first
+            axis.horizontal -> (paper.bottom - axis.position * paper.height).toFloat()
+            else -> (paper.left + axis.position * paper.width).toFloat()
+        }
+        val length = span.second - span.first
+        val ticks = plotTicks(axis, range.start, range.endInclusive, length, (if (axis.horizontal) 100.dp else 48.dp).toPx())
+        val gap = (if (axis.horizontal) 4.dp else 6.dp).toPx()
+        for (tick in ticks) {
+            val text = measurer.measure(tick.label, style)
+            if (axis.horizontal) {
+                val x = g.px(tick.value)
+                if (axis.showGrid && axis.type != PlotAxisType.Category) drawLine(grid, Offset(x, counter.first), Offset(x, counter.second), hairline)
+                drawText(text, topLeft = Offset(x - text.size.width / 2f, if (far) line - gap - text.size.height else line + gap))
+            } else {
+                val y = g.py(tick.value)
+                if (axis.showGrid) drawLine(grid, Offset(counter.first, y), Offset(counter.second, y), hairline)
+                drawText(text, topLeft = Offset(if (far) line + gap else line - text.size.width - gap, y - text.size.height / 2f))
+            }
+        }
+        if (!axis.horizontal && axis.overlaying == null && range.start < 0 && range.endInclusive > 0 && axis.type == PlotAxisType.Linear) {
+            val y = g.py(0.0)
+            drawLine(axisText.copy(alpha = 0.6f), Offset(counter.first, y), Offset(counter.second, y), hairline * 1.5f)
+        }
+        axis.title?.let { title ->
+            val text = measurer.measure(title, style.copy(color = axisText))
+            val reach = thickness(axis)
+            if (axis.horizontal) {
+                val centre = (span.first + span.second) / 2f
+                val y = if (far) line - reach else line + reach - text.size.height
+                drawText(text, topLeft = Offset(centre - text.size.width / 2f, y))
+            } else {
+                val centre = (span.first + span.second) / 2f
+                val x = if (far) line + reach - text.size.height / 2f else line - reach + text.size.height / 2f
+                rotate(-90f, Offset(x, centre)) {
+                    drawText(text, topLeft = Offset(x - text.size.width / 2f, centre - text.size.height / 2f))
+                }
+            }
         }
     }
 
-    drawShapes(figure.shapes, below = true, geometry, fullArea, labelText)
-    clipRect(area.left, area.top, area.right, area.bottom) {
-        var previous: LineTrace? = null
-        figure.traces.forEachIndexed { index, trace ->
-            if (index in hidden) {
-                if (trace is LineTrace) previous = trace
-                return@forEachIndexed
-            }
+    drawShapes(figure.shapes, below = true, panels, paper, labelText)
+    // tonexty fills to the trace before on the same axes.
+    val previous = HashMap<Pair<String, String>, LineTrace>()
+    figure.traces.forEachIndexed { index, trace ->
+        if (index in hidden) {
+            if (trace is LineTrace) previous[trace.xAxis to trace.yAxis] = trace
+            return@forEachIndexed
+        }
+        val geometry = panels.of(trace)
+        val xAxis = figure.axis(trace.xAxis)
+        val yAxis = figure.axis(trace.yAxis)
+        clipRect(geometry.area.left, geometry.area.top, geometry.area.right, geometry.area.bottom) {
             when (trace) {
                 is HeatmapTrace -> {
                     drawHeatmap(trace, geometry, heatBitmaps)
-                    drawHeatmapLabels(trace, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText)
+                    drawHeatmapLabels(trace, geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText)
                 }
                 is BarTrace -> {
                     for (i in trace.start.indices) {
@@ -794,7 +956,7 @@ private fun DrawScope.drawCartesian(
                         val normalized = Rect(min(rect.left, rect.right), min(rect.top, rect.bottom), max(rect.left, rect.right), max(rect.top, rect.bottom))
                         drawRect(color, Offset(normalized.left, normalized.top), Size(normalized.width, normalized.height))
                     }
-                    drawBarLabels(trace, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText)
+                    drawBarLabels(trace, geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText)
                 }
                 is BoxTrace -> drawBoxes(trace, geometry)
                 is LineTrace -> {
@@ -803,18 +965,18 @@ private fun DrawScope.drawCartesian(
                         selectedPoints.asSequence().filter { it.traceKey == traceId }.map { it.pointIndex }.toSet()
                     }.orEmpty()
                     drawLineTrace(
-                        trace, previous, geometry, measurer, style, figure.textPolicy, figure.x, figure.y, labelText,
+                        trace, previous[trace.xAxis to trace.yAxis], geometry, measurer, style, figure.textPolicy, xAxis, yAxis, labelText,
                         selectedIndices.takeIf { selectedPoints.isNotEmpty() }, selectedPoints.isNotEmpty(), selectionColor,
                     )
-                    previous = trace
+                    previous[trace.xAxis to trace.yAxis] = trace
                 }
                 is PieTrace -> Unit
             }
         }
     }
-    colorbar?.let { drawColorBar(it, area, measurer, style) }
-    drawShapes(figure.shapes, below = false, geometry, fullArea, labelText)
-    drawAnnotations(figure.annotations, geometry, fullArea, measurer, style, labelText)
+    colorbar?.let { drawColorBar(it, Rect(area.left, area.top, size.width - colorbarRoom - 12.dp.toPx(), area.bottom), measurer, style) }
+    drawShapes(figure.shapes, below = false, panels, paper, labelText)
+    drawAnnotations(figure.annotations, panels, paper, measurer, style, labelText)
 }
 
 private fun refX(ref: PlotRef, value: Double, g: PlotGeometry, paper: Rect): Float = when (ref.kind) {
@@ -842,9 +1004,14 @@ internal fun plotDashIntervals(dash: String, width: Float): FloatArray? {
     }
 }
 
-private fun DrawScope.drawShapes(shapes: List<PlotShape>, below: Boolean, g: PlotGeometry, paper: Rect, defaultLine: Color) {
+/** The axes a shape or annotation is placed on: a paper reference takes the main axis in that direction. */
+private fun PlotPanels.forRefs(x: PlotRef, y: PlotRef): PlotGeometry =
+    pair(if (x.kind == PlotRefKind.Paper) "x" else x.axis, if (y.kind == PlotRefKind.Paper) "y" else y.axis)
+
+private fun DrawScope.drawShapes(shapes: List<PlotShape>, below: Boolean, panels: PlotPanels, paper: Rect, defaultLine: Color) {
     for (shape in shapes) {
         if (shape.below != below) continue
+        val g = panels.forRefs(shape.xRef, shape.yRef)
         val x0 = refX(shape.xRef, shape.x0, g, paper)
         val x1 = refX(shape.xRef, shape.x1, g, paper)
         val y0 = refY(shape.yRef, shape.y0, g, paper)
@@ -925,13 +1092,14 @@ internal fun boxEdgeToward(box: Rect, target: Offset): Offset {
 
 private fun DrawScope.drawAnnotations(
     annotations: List<PlotAnnotation>,
-    g: PlotGeometry,
+    panels: PlotPanels,
     paper: Rect,
     measurer: TextMeasurer,
     style: TextStyle,
     defaultColor: Color,
 ) {
     for (annotation in annotations) {
+        val g = panels.forRefs(annotation.xRef, annotation.yRef)
         val shiftX = annotation.xShift.dp.toPx()
         val shiftY = -annotation.yShift.dp.toPx()
         val pointX = refX(annotation.xRef, annotation.x, g, paper)
@@ -1487,7 +1655,7 @@ private fun DrawScope.drawBoxes(trace: BoxTrace, g: PlotGeometry) {
     }
 }
 
-private fun DrawScope.drawHeatmap(trace: HeatmapTrace, g: PlotGeometry, cache: HashMap<Pair<Boolean, Boolean>, ImageBitmap>) {
+private fun DrawScope.drawHeatmap(trace: HeatmapTrace, g: PlotGeometry, cache: HashMap<Pair<HeatmapTrace, Pair<Boolean, Boolean>>, ImageBitmap>) {
     val x0 = g.px(trace.xEdges.first())
     val x1 = g.px(trace.xEdges.last())
     val y0 = g.py(trace.yEdges.first())
@@ -1507,7 +1675,8 @@ private fun DrawScope.drawHeatmap(trace: HeatmapTrace, g: PlotGeometry, cache: H
     // One pixel per cell, scaled up unfiltered: a 1000 x 1000 image is one draw.
     val flipX = x0 > x1
     val flipY = y0 < y1
-    val image = cache.getOrPut(flipX to flipY) {
+    // Keyed by trace too: heatmaps sharing a color axis each have their own image.
+    val image = cache.getOrPut(trace to (flipX to flipY)) {
         val rows = trace.z.size
         val columns = trace.z.firstOrNull()?.size ?: 0
         val span = trace.zMax - trace.zMin
@@ -1685,8 +1854,8 @@ private fun hoverLines(
 ): List<String> {
     val hover = trace.hover
     val fields = mutableMapOf<String, PlotHoverValue>()
-    x?.let { fields["x"] = hoverValue(figure.x, it) }
-    y?.let { fields["y"] = hoverValue(figure.y, it) }
+    x?.let { fields["x"] = hoverValue(figure.axis(trace.xAxis), it) }
+    y?.let { fields["y"] = hoverValue(figure.axis(trace.yAxis), it) }
     z?.let { fields["z"] = PlotHoverValue(formatNumber(it, 0.0), it) }
     (trace as? LineTrace)?.markerSizeValues?.getOrNull(pointIndex)?.let { size ->
         fields["marker.size"] = PlotHoverValue(formatNumber(size, 0.0), size, PlotAxisType.Linear)
@@ -1720,9 +1889,10 @@ private fun hoverLines(
     return lines
 }
 
-private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: Offset, radius: Float): PlotHover? {
+private fun hitTest(figure: PlotFigure, hidden: Set<Int>, panels: PlotPanels, at: Offset, radius: Float): PlotHover? {
     if (figure.hoverMode == PlotHoverMode.Off) return null
     figure.pie?.let { pie ->
+        val g = panels.main
         val centre = g.area.center
         val r = g.area.width / 2
         val d = hypot(at.x - centre.x, at.y - centre.y)
@@ -1748,7 +1918,6 @@ private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: O
         }
         return null
     }
-    if (!g.area.contains(at)) return null
     val hits = mutableListOf<PlotHoverHit>()
     fun canImprove(traceIndex: Int, distance: Float): Boolean = if (figure.hoverMode == PlotHoverMode.Closest) {
         hits.firstOrNull()?.distance?.let { distance < it } ?: true
@@ -1771,6 +1940,9 @@ private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: O
     }
     figure.traces.forEachIndexed { index, trace ->
         if (index in hidden) return@forEachIndexed
+        // Only the panel under the pointer answers, as plotly.js hovers one subplot at a time.
+        val g = panels.of(trace)
+        if (!g.area.contains(at)) return@forEachIndexed
         when (trace) {
             is LineTrace -> for (i in trace.xs.indices) {
                 if (trace.ys[i].isNaN() || trace.xs[i].isNaN()) continue
@@ -1821,7 +1993,8 @@ private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: O
                     val x = box.position + trace.offset
                     if (canImprove(index, 0f)) addHit(index, Offset(centre, g.py(box.median)), trace.color, 0f, x, box.median) {
                         if (trace.hover.templateAt(index) == null && trace.hover.info in setOf(null, "all")) {
-                            listOf("max ${figure.y.label(box.max)}", "q3 ${figure.y.label(box.q3)}", "median ${figure.y.label(box.median)}", "q1 ${figure.y.label(box.q1)}", "min ${figure.y.label(box.min)}", "n = ${box.count}")
+                            val axis = figure.axis(trace.yAxis)
+                            listOf("max ${axis.label(box.max)}", "q3 ${axis.label(box.q3)}", "median ${axis.label(box.median)}", "q1 ${axis.label(box.q1)}", "min ${axis.label(box.min)}", "n = ${box.count}")
                                 .let { if (trace.name.isNotEmpty() && figure.traces.size > 1) listOf(trace.name) + it else it }
                         } else hoverLines(figure, trace, index, x, box.median)
                     }
@@ -1856,10 +2029,12 @@ private fun hitTest(figure: PlotFigure, hidden: Set<Int>, g: PlotGeometry, at: O
         return PlotHover(hit.at, hit.color, hit.lines)
     }
     val xMode = figure.hoverMode == PlotHoverMode.X || figure.hoverMode == PlotHoverMode.XUnified
-    val axis = if (xMode) figure.x else figure.y
-    val target = if (xMode) g.dataX(at.x) else g.dataY(at.y)
     val selected = hits.sortedBy { it.traceIndex }
     if (selected.isEmpty()) return null
+    val first = figure.traces[selected.first().traceIndex]
+    val axis = figure.axis(if (xMode) first.xAxis else first.yAxis)
+    val g = panels.of(first)
+    val target = if (xMode) g.dataX(at.x) else g.dataY(at.y)
     val unified = figure.hoverMode == PlotHoverMode.XUnified || figure.hoverMode == PlotHoverMode.YUnified
     val lines = if (unified) {
         val axisValue = selected.first().let { if (xMode) it.x else it.y } ?: target

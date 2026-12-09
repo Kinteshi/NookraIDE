@@ -350,9 +350,85 @@ class PlotlyFigureTest {
             assertFalse(name, plotlyNativeSupported(json(name)))
             assertNull(name, plotlyFigure(json(name)))
         }
-        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4", "error_bars", "bubble", "heatmap", "annotated")) {
+        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4", "error_bars", "bubble", "heatmap", "annotated", "secondary_y", "multi_axes")) {
             assertTrue("$name: ${plotlyNativeSupportReason(json(name))}", plotlyNativeSupported(json(name)))
         }
+    }
+
+    @Test
+    fun drawsSecondaryAndFreeAxesOverTheMainPlot() {
+        // make_subplots(specs=[[{"secondary_y": True}]]): bars on y, a line on y2 at the right.
+        val secondary = figure("secondary_y")
+        val (bars, line) = secondary.traces
+        assertEquals("y" to "y2", bars.yAxis to line.yAxis)
+        val y2 = secondary.axis("y2")
+        assertEquals("y", y2.overlaying)
+        assertEquals("right", y2.side)
+        assertEquals("price", y2.title)
+        assertFalse(y2.showGrid)
+        assertEquals(0.94, secondary.x.domain.endInclusive, 0.0)
+        assertEquals(PlotHoverMode.XUnified, secondary.hoverMode)
+        val ranges = secondary.autoRanges(emptySet())
+        // Each axis fits its own traces: y from the zero of the bars, y2 around the prices.
+        assertEquals(0.0, ranges.getValue("y").start, 0.0)
+        assertTrue(ranges.getValue("y").endInclusive >= 150.0)
+        assertTrue(ranges.getValue("y2").start > 1.0 && ranges.getValue("y2").endInclusive < 2.0)
+        assertEquals(PlotAxisType.Date, secondary.axis(line.xAxis).type)
+
+        // plotly.js's multiple-axes example: free axes at paper positions inside a narrowed x domain.
+        val multi = figure("multi_axes")
+        assertEquals(listOf("x", "y", "y2", "y3", "y4"), multi.axes.keys.toList())
+        assertNull(multi.axis("y2").anchor)
+        assertEquals(0.15, multi.axis("y2").position, 0.0)
+        assertEquals("x", multi.axis("y3").anchor)
+        assertEquals(0.3..0.7, multi.x.domain)
+        assertEquals("y", multi.domainAxis("y4").id)
+        assertTrue(multi.autoRanges(emptySet()).getValue("y4").start > 300_000.0)
+
+        // Zooming and autoscale reach every axis but the fixed ones.
+        val source = json("secondary_y").deepCopy().also {
+            it.getAsJsonObject("layout").getAsJsonObject("yaxis2").addProperty("fixedrange", true)
+        }
+        val fixed = plotlyFigure(source)!!
+        val state = PlotlyInteractionState()
+        state.zoomBy(2.0, fixed)
+        val home = fixed.autoRanges(emptySet())
+        val zoomed = state.view!!.ranges
+        assertEquals(home.getValue("y2"), zoomed.getValue("y2"))
+        val span = { r: ClosedFloatingPointRange<Double> -> r.endInclusive - r.start }
+        assertEquals(span(home.getValue("y")) / 2, span(zoomed.getValue("y")), 1e-9)
+        assertEquals(PlotView(1.0..2.0, 3.0..4.0).over(home).getValue("y2"), home.getValue("y2"))
+    }
+
+    @Test
+    fun groupsBarsOnlyWithinOnePairOfAxes() {
+        val source = JsonParser.parseString(
+            """{"data":[{"type":"bar","x":["a","b"],"y":[1,2]},{"type":"bar","x":["a","b"],"y":[30,40],"yaxis":"y2"}],
+              "layout":{"barmode":"group","yaxis2":{"overlaying":"y","side":"right"}}}""",
+        ).asJsonObject
+        val (first, second) = plotlyFigure(source)!!.traces.map { it as BarTrace }
+        // Overlaid bars share the slot, as in plotly.js, rather than sitting side by side.
+        assertArrayEquals(first.start, second.start, 0.0)
+        assertArrayEquals(first.end, second.end, 0.0)
+    }
+
+    @Test
+    fun leavesUnsupportedAxisArrangementsToPlotlyJs() {
+        fun reason(layout: String, trace: String = """{"type":"scatter","x":[1,2],"y":[3,4]}"""): String? =
+            plotlyNativeSupportReason(JsonParser.parseString("""{"data":[$trace],"layout":$layout}""").asJsonObject)
+        assertEquals("Subplots are not supported.", plotlyNativeSupportReason(json("subplots")))
+        assertEquals("Axis 'xaxis1' is not supported.", reason("""{"xaxis1":{}}"""))
+        assertEquals(
+            "A trace refers to an axis the layout does not define.",
+            reason("{}", """{"type":"scatter","x":[1,2],"y":[3,4],"yaxis":"y2"}"""),
+        )
+        assertEquals(
+            "An axis cannot overlay an overlaying axis.",
+            reason("""{"yaxis2":{"overlaying":"y"},"yaxis3":{"overlaying":"y2"}}"""),
+        )
+        assertEquals("This axis side is not supported.", reason("""{"yaxis2":{"overlaying":"y","side":"top"}}"""))
+        assertEquals("Shifted axes are not supported.", reason("""{"yaxis2":{"overlaying":"y","autoshift":true}}"""))
+        assertNull(reason("""{"yaxis2":{"overlaying":"y","side":"right"},"annotations":[{"text":"max","x":2,"y":4,"yref":"y2"}]}"""))
     }
 
     @Test

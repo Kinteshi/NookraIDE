@@ -78,7 +78,8 @@ hover, label or scientific semantics are still shown with plotly.js in the noteb
 fallback. Native charts also honor explicit axis ticks and units, linear equal-aspect plots, shared colour ranges,
 scatter marker sizes/symbols/opacity and data-unit error bars when those settings are supported. Expanded scatter
 charts also offer click, box and lasso selection of source points. Selection is local to the chart, with Shift to add,
-Ctrl to toggle, and a clear-selection control.
+Ctrl to toggle, and a clear-selection control. Reference lines and regions, annotations, and secondary or free
+overlaying y/x axes (such as `make_subplots` with `secondary_y`) are drawn natively too.
 
 ## Updating
 
