@@ -68,11 +68,13 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -441,8 +443,10 @@ internal fun PlotlyChart(
         val moved = HashSet<String>()
         for (g in targets) {
             for ((id, horizontal) in listOf(g.xAxis to true, g.yAxis to false)) {
-                if (!moved.add(id) || figure.axis(id).fixedRange) continue
-                ranges[id] = change(id, horizontal, g, ranges[id] ?: continue)
+                if (id in moved || figure.axis(id).fixedRange) continue
+                val range = change(id, horizontal, g, ranges[id] ?: continue)
+                // Matched axes move as one, as in facets.
+                for (member in figure.matched(id)) if (moved.add(member) && member in ranges) ranges[member] = range
             }
         }
         state.view = PlotView(ranges)
@@ -708,6 +712,9 @@ internal fun PlotlyChart(
             val entries: List<Pair<String, Int>> = pie?.let { p -> p.labels.mapIndexed { i, label -> label to p.colors[i] } }
                 ?: figure.traces.filter { it.showLegend && it !is HeatmapTrace }.map { it.name to it.color }
             val indexes: List<Int> = if (pie != null) pie.labels.indices.toList() else figure.traces.indices.filter { figure.traces[it].showLegend && figure.traces[it] !is HeatmapTrace }
+            // A legend entry switches its whole legend group, such as one colour across facets.
+            fun members(index: Int): Set<Int> = if (pie != null) setOf(index) else figure.legendMembers(index)
+            val controlled = indexes.flatMap(::members).toSet()
             FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 entries.forEachIndexed { n, (name, color) ->
                     val index = indexes[n]
@@ -718,8 +725,8 @@ internal fun PlotlyChart(
                                 if (state.interactive) Modifier.combinedClickable(
                                     onClickLabel = if (off) "Show $name" else "Hide $name",
                                     onLongClickLabel = "Show only $name",
-                                    onLongClick = { state.hidden = (indexes.toSet() - index) },
-                                    onClick = { state.hidden = if (off) hidden - index else hidden + index },
+                                    onLongClick = { state.hidden = controlled - members(index) },
+                                    onClick = { state.hidden = if (off) hidden - members(index) else hidden + members(index) },
                                 ) else Modifier,
                             )
                             .padding(vertical = 6.dp),
@@ -814,11 +821,17 @@ private fun DrawScope.drawCartesian(
     }.firstOrNull() as? HeatmapTrace
     val axes = figure.axes.values.toList()
     // How far each axis's tick labels and title reach out from its line.
-    fun thickness(axis: PlotAxis): Float = if (axis.horizontal) {
-        (if (axis.type == PlotAxisType.Date) 40.dp else 26.dp).toPx() + (if (axis.title != null) 16.dp.toPx() else 0f)
-    } else {
-        56.dp.toPx() + (if (axis.title != null) 16.dp.toPx() else 0f)
+    fun thickness(axis: PlotAxis): Float {
+        val labels = when {
+            !axis.showTickLabels -> 0.dp
+            axis.horizontal -> if (axis.type == PlotAxisType.Date) 40.dp else 26.dp
+            else -> 56.dp
+        }
+        return labels.toPx() + (if (axis.title != null) 16.dp.toPx() else 0f)
     }
+    // Paper annotations outside the plot, such as facet labels, get room in the margins.
+    val paperNotes = figure.annotations.filter { it.xRef.kind == PlotRefKind.Paper && it.yRef.kind == PlotRefKind.Paper }
+        .mapNotNull { note -> annotationLayout(note, measurer, style, axisText)?.let { note to annotationSize(note, it) } }
     // Where an axis line sits, as a fraction of the paper from its left or bottom.
     fun lineFraction(axis: PlotAxis): Double {
         val anchor = axis.anchor ?: return axis.position
@@ -848,6 +861,17 @@ private fun DrawScope.drawCartesian(
                 "top" -> t = max(t, need - ((1 - f) * height).toFloat())
                 else -> b = max(b, need - (f * height).toFloat())
             }
+        }
+        val room = 4.dp.toPx()
+        for ((note, box) in paperNotes) {
+            if (note.showArrow) continue
+            val at = Offset((left + note.x * width).toFloat(), (top + (1 - note.y) * height).toFloat())
+            val rect = annotationBox(note, at, box)
+            // At most a quarter of the chart each, so a note far off the paper can't squeeze the plot away.
+            l = max(l, min(left - rect.left + room, size.width / 4))
+            r = max(r, min(rect.right - (left + width) + room, size.width / 4))
+            t = max(t, min(top - rect.top + room, size.height / 4))
+            b = max(b, min(rect.bottom - (top + height) + room, size.height / 4))
         }
         left = l
         right = r + colorbarRoom
@@ -895,15 +919,15 @@ private fun DrawScope.drawCartesian(
         val ticks = plotTicks(axis, range.start, range.endInclusive, length, (if (axis.horizontal) 100.dp else 48.dp).toPx())
         val gap = (if (axis.horizontal) 4.dp else 6.dp).toPx()
         for (tick in ticks) {
-            val text = measurer.measure(tick.label, style)
+            val text = if (axis.showTickLabels) measurer.measure(tick.label, style) else null
             if (axis.horizontal) {
                 val x = g.px(tick.value)
                 if (axis.showGrid && axis.type != PlotAxisType.Category) drawLine(grid, Offset(x, counter.first), Offset(x, counter.second), hairline)
-                drawText(text, topLeft = Offset(x - text.size.width / 2f, if (far) line - gap - text.size.height else line + gap))
+                text?.let { drawText(it, topLeft = Offset(x - it.size.width / 2f, if (far) line - gap - it.size.height else line + gap)) }
             } else {
                 val y = g.py(tick.value)
                 if (axis.showGrid) drawLine(grid, Offset(counter.first, y), Offset(counter.second, y), hairline)
-                drawText(text, topLeft = Offset(if (far) line + gap else line - text.size.width - gap, y - text.size.height / 2f))
+                text?.let { drawText(it, topLeft = Offset(if (far) line + gap else line - it.size.width - gap, y - it.size.height / 2f)) }
             }
         }
         if (!axis.horizontal && axis.overlaying == null && range.start < 0 && range.endInclusive > 0 && axis.type == PlotAxisType.Linear) {
@@ -974,7 +998,11 @@ private fun DrawScope.drawCartesian(
             }
         }
     }
-    colorbar?.let { drawColorBar(it, Rect(area.left, area.top, size.width - colorbarRoom - 12.dp.toPx(), area.bottom), measurer, style) }
+    // The colour bar spans every panel's height.
+    val ySpans = axes.filter { !it.horizontal }.mapNotNull { spans[it.id] }
+    colorbar?.let {
+        drawColorBar(it, Rect(area.left, ySpans.minOf { s -> s.first }, size.width - colorbarRoom - 12.dp.toPx(), ySpans.maxOf { s -> s.second }), measurer, style)
+    }
     drawShapes(figure.shapes, below = false, panels, paper, labelText)
     drawAnnotations(figure.annotations, panels, paper, measurer, style, labelText)
 }
@@ -1118,24 +1146,8 @@ private fun DrawScope.drawAnnotations(
             else -> Offset(head.x + annotation.ax.toFloat().dp.toPx(), head.y + annotation.ay.toFloat().dp.toPx())
         }
         fun faded(color: Color) = color.copy(alpha = color.alpha * annotation.opacity)
-        val textColor = faded(annotation.fontColor?.let(::Color) ?: defaultColor)
-        val layout = annotation.text.takeIf(String::isNotEmpty)?.let { text ->
-            measurer.measure(
-                text,
-                style.copy(
-                    fontSize = (annotation.fontSize ?: 12f).sp,
-                    color = textColor,
-                    textAlign = when (annotation.align) {
-                        "left" -> TextAlign.Left
-                        "right" -> TextAlign.Right
-                        else -> TextAlign.Center
-                    },
-                ),
-            )
-        }
-        val pad = (annotation.borderPad + annotation.borderWidth).dp.toPx()
-        val boxSize = layout?.let { Size(it.size.width + 2 * pad, it.size.height + 2 * pad) } ?: Size.Zero
-        val box = annotationBox(annotation, tail, boxSize)
+        val layout = annotationLayout(annotation, measurer, style, defaultColor)
+        val box = annotationBox(annotation, tail, layout?.let { annotationSize(annotation, it) } ?: Size.Zero)
         if (annotation.showArrow) {
             val arrow = faded(annotation.arrowColor?.let(::Color) ?: defaultColor)
             val width = annotation.arrowWidth.dp.toPx()
@@ -1163,8 +1175,36 @@ private fun DrawScope.drawAnnotations(
         annotation.borderColor?.takeIf { annotation.borderWidth > 0f }?.let {
             drawRect(faded(Color(it)), box.topLeft, box.size, style = Stroke(annotation.borderWidth.dp.toPx()))
         }
-        drawText(layout, topLeft = Offset(box.left + pad, box.top + pad))
+        val centre = box.center
+        rotate(annotation.angle, centre) {
+            drawText(layout, topLeft = Offset(centre.x - layout.size.width / 2f, centre.y - layout.size.height / 2f))
+        }
     }
+}
+
+private fun annotationLayout(annotation: PlotAnnotation, measurer: TextMeasurer, style: TextStyle, defaultColor: Color): TextLayoutResult? =
+    annotation.text.takeIf(String::isNotEmpty)?.let { text ->
+        val color = annotation.fontColor?.let(::Color) ?: defaultColor
+        measurer.measure(
+            text,
+            style.copy(
+                fontSize = (annotation.fontSize ?: 12f).sp,
+                color = color.copy(alpha = color.alpha * annotation.opacity),
+                textAlign = when (annotation.align) {
+                    "left" -> TextAlign.Left
+                    "right" -> TextAlign.Right
+                    else -> TextAlign.Center
+                },
+            ),
+        )
+    }
+
+/** The annotation's box with its padding and border, turned with its text: Plotly anchors the turned box. */
+private fun Density.annotationSize(annotation: PlotAnnotation, layout: TextLayoutResult): Size {
+    val pad = (annotation.borderPad + annotation.borderWidth).dp.toPx()
+    val width = layout.size.width + 2 * pad
+    val height = layout.size.height + 2 * pad
+    return if (abs(annotation.angle / 90f).roundToInt() % 2 == 1) Size(height, width) else Size(width, height)
 }
 
 private fun textStyle(config: PlotTextConfig, policy: PlotTextPolicy, base: TextStyle, color: Color): TextStyle =

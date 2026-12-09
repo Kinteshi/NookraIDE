@@ -3919,6 +3919,34 @@ changed. Focused `PlotlyFigureTest` cases cover plotly.py's secondary-y and plot
 multiple-axes output (axes, sides, free positions, domains, per-axis autorange, zoom with a fixed axis), per-pair bar
 grouping and fallback reasons. No tablet UI check was done; current local changes have no matching CI run.
 
+## 106. Native Plotly subplots and facets (G53, part 3; 12-08; done locally)
+
+The native chart now draws several panels in one figure: what plotly.py's `make_subplots` writes (each panel its own
+x/y pair with domains, `shared_xaxes`/`shared_yaxes` and `subplot_titles`) and plotly express's `facet_col`,
+`facet_row` and `facet_col_wrap` output. Each panel has its own grid, ticks, titles and clipping, on the axis lines
+its anchors give.
+
+Axes with `matches` act as one: they share a type, categories (in the first-listed order across all of them) and an
+autorange over all their data, and zoom, pan and box zoom in any panel move every matched axis, as facets do in
+plotly.js. Unmatched panels keep their own ranges. `showticklabels: false` hides an axis's labels and the space they
+would take, so inner facet axes don't push the panels apart. Annotations may be turned by right angles, which draws
+px's row labels beside the right-hand column; like plotly.js, the turned box is what is anchored. Paper annotations
+outside the plot, such as facet and subplot titles, now get room in the margins (at most a quarter of the chart each).
+A legend entry shows and hides its whole `legendgroup`, so one colour switches in every facet; long-press "show only"
+keeps the group. The colour bar spans all panels.
+
+`layout.grid`, matches between different letters or onto overlaying axes, loops of matches, matched axes of different
+types and other text angles keep plotly.js with a precise reason.
+
+**Found on second pass:** an empty `matches`, `overlaying` or `anchor` string would have thrown in the support
+check (the latter two since 105) and crashed building the outputs; they now fall back with a reason.
+**Tests:** 501 app tests (499 passed, 2 skipped), `assembleDebug` and `git diff --check` passed; no daemon code
+changed. Focused `PlotlyFigureTest` cases cover px facet output (matched groups, shared autorange, hidden inner tick
+labels, turned row labels, legend groups), matched category axes and fallback reasons; `subplots.json` moved to the
+supported list. A temporary check also drew plotly.py's `facet_col_wrap`, shared-axis `make_subplots` with titles,
+and histogram, box and date facets natively. No tablet UI check was done; current local changes have no matching CI
+run.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3957,7 +3985,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | | G49 | Done in 101 | L | Native bar/heatmap/scatter/pie labels, generated `text_auto` attributes, text templates and info, placement, contrast, fit policy; reuses G48's formatter |
 | | G52 | Done in 102 | L | Native explicit ticks/formatting/units, linear equal-aspect axes, shared heatmap/scatter colour bounds, scatter marker size/symbol/opacity and data-unit error bars; unsupported combinations retain plotly.js |
 | | G51 | Done in 103 | L | Expanded native scatter click/box/lasso selection, original trace/point IDs, selected styling, Shift add/Ctrl toggle and clear; no kernel callback |
-| | G53 | 104–105 done; 106–107 open | L+ | In parts: shapes/annotations (104, done); overlaying and free axes (105, done); subplots/facets (106); range slider/selector (107); retain WebView until supported |
+| | G53 | 104–106 done; 107 open | L+ | In parts: shapes/annotations (104, done); overlaying and free axes (105, done); subplots/facets (106, done); range slider/selector (107); retain WebView until supported |
 | | G55 | – | L+ | Later: native FigureWidget comm/events and Python linked-chart callbacks; depends on G51 event identities, separate from saved MIME figures |
 | | G54 | – | M to assess; L to extract | Later: standalone Compose chart library with separate Plotly adapter; after G47-G52 state/interaction/event contracts stabilize |
 | | G41 | Done in 76 | S | **Zero-download syntax highlighting via `com.aardarch:aardink-languages:0.10.0`** (user, 11-17). Done in batch 76 (with stability pass): wired `BuiltInLanguages` (20 languages, `PlainText` excluded) ahead of `tm4e` + Open VSX Grammar Packs (with `languagePackOffer` quiet for built-in files and `(built in)` noted in the pack picker), added `BuiltInSemanticTokenizer` (`lastRawResult` `ScanCache` preservation) while keeping `LanguageConfiguration` (`A14`) disabled, keyed Markdown side-preview editors by path, and mapped `SyntaxPalette` (`classic` / `materialYou`), `HighContrast` font styles, and `EditorThemeParser.fromJson` (imported JSON themes) onto Aardink `TokenType` entries |

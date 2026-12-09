@@ -346,11 +346,11 @@ class PlotlyFigureTest {
 
     @Test
     fun leavesWhatItCannotDrawToPlotlyJs() {
-        for (name in listOf("subplots", "scatter3d", "animated", "violin")) {
+        for (name in listOf("scatter3d", "animated", "violin")) {
             assertFalse(name, plotlyNativeSupported(json(name)))
             assertNull(name, plotlyFigure(json(name)))
         }
-        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4", "error_bars", "bubble", "heatmap", "annotated", "secondary_y", "multi_axes")) {
+        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4", "error_bars", "bubble", "heatmap", "annotated", "secondary_y", "multi_axes", "subplots", "facets")) {
             assertTrue("$name: ${plotlyNativeSupportReason(json(name))}", plotlyNativeSupported(json(name)))
         }
     }
@@ -416,7 +416,6 @@ class PlotlyFigureTest {
     fun leavesUnsupportedAxisArrangementsToPlotlyJs() {
         fun reason(layout: String, trace: String = """{"type":"scatter","x":[1,2],"y":[3,4]}"""): String? =
             plotlyNativeSupportReason(JsonParser.parseString("""{"data":[$trace],"layout":$layout}""").asJsonObject)
-        assertEquals("Subplots are not supported.", plotlyNativeSupportReason(json("subplots")))
         assertEquals("Axis 'xaxis1' is not supported.", reason("""{"xaxis1":{}}"""))
         assertEquals(
             "A trace refers to an axis the layout does not define.",
@@ -429,6 +428,60 @@ class PlotlyFigureTest {
         assertEquals("This axis side is not supported.", reason("""{"yaxis2":{"overlaying":"y","side":"top"}}"""))
         assertEquals("Shifted axes are not supported.", reason("""{"yaxis2":{"overlaying":"y","autoshift":true}}"""))
         assertNull(reason("""{"yaxis2":{"overlaying":"y","side":"right"},"annotations":[{"text":"max","x":2,"y":4,"yref":"y2"}]}"""))
+        assertEquals("This axis match is not supported.", reason("""{"xaxis2":{"matches":"y"}}"""))
+        // Empty references are refused rather than read past.
+        assertEquals("This axis match is not supported.", reason("""{"xaxis2":{"matches":""}}"""))
+        assertEquals("This axis overlay is not supported.", reason("""{"yaxis2":{"overlaying":""}}"""))
+        assertEquals("This axis anchor is not supported.", reason("""{"yaxis2":{"overlaying":"y","anchor":""}}"""))
+        assertEquals("Axis matches must not form a loop.", reason("""{"xaxis":{"matches":"x2"},"xaxis2":{"matches":"x"}}"""))
+        assertEquals("Matched overlaying axes are not supported.", reason("""{"yaxis2":{"overlaying":"y","matches":"y"}}"""))
+        assertEquals(
+            "Matched axes must have the same type.",
+            reason("""{"xaxis2":{"anchor":"y2","matches":"x","type":"log"},"yaxis2":{"anchor":"x2"}}"""),
+        )
+        assertEquals("Axis showticklabels must be boolean.", reason("""{"yaxis":{"showticklabels":"no"}}"""))
+    }
+
+    @Test
+    fun drawsFacetsWithMatchedAxesAndGroupedLegends() {
+        // plotly.py: px.scatter(df, x="x", y="y", color="c", facet_col="col", facet_row="row").
+        val figure = plotlyFigure(json("facets"))!!
+        assertEquals(8, figure.axes.size)
+        assertEquals(listOf("x", "x2", "x3", "x4"), figure.matched("x4"))
+        assertEquals(listOf("y", "y2", "y3", "y4"), figure.matched("y"))
+        // Matched axes share one autorange over every panel's data, and keep it when zoomed together.
+        val auto = figure.autoRanges(emptySet())
+        val x = auto.getValue("x")
+        assertTrue(x.start < 1.0 && x.endInclusive > 20.0)
+        assertTrue(figure.matched("x").all { auto.getValue(it) == x })
+        assertTrue(figure.matched("y").all { auto.getValue(it) == auto.getValue("y") })
+        assertFalse(figure.axis("y2").showTickLabels)
+        assertTrue(figure.axis("y3").showTickLabels)
+        assertEquals(0.5..0.98, figure.axis("x2").domain)
+        // The row labels are turned a quarter, beside the right-hand column.
+        assertEquals(listOf(0f, 0f, 90f, 90f), figure.annotations.map { it.angle })
+        // One legend entry per colour switches that colour in every facet.
+        val a = figure.traces.indices.filter { figure.traces[it].name == "a" }.toSet()
+        assertEquals(4, a.size)
+        assertEquals(a, figure.legendMembers(a.first()))
+        assertEquals(1, a.count { figure.traces[it].showLegend })
+    }
+
+    @Test
+    fun matchedCategoryAxesShareTheirCategories() {
+        val figure = plotlyFigure(
+            JsonParser.parseString(
+                """{"data":[{"type":"bar","x":["a","b"],"y":[1,2]},{"type":"bar","x":["c"],"y":[3],"xaxis":"x2","yaxis":"y2"}],
+                  "layout":{"xaxis":{"domain":[0,0.45]},"xaxis2":{"anchor":"y2","domain":[0.55,1],"matches":"x"},"yaxis2":{"anchor":"x2"}}}""",
+            ).asJsonObject,
+        )!!
+        assertEquals(listOf("a", "b", "c"), figure.axis("x2").categories)
+        assertEquals(listOf("a", "b", "c"), figure.x.categories)
+        val second = figure.traces[1] as BarTrace
+        assertEquals(2.0, (second.start[0] + second.end[0]) / 2, 1e-9)
+        // Separate panels: y2 keeps its own range.
+        val ranges = figure.autoRanges(emptySet())
+        assertTrue(ranges.getValue("y2").endInclusive > ranges.getValue("y").endInclusive)
     }
 
     @Test
@@ -480,7 +533,8 @@ class PlotlyFigureTest {
         assertEquals("Shape type 'path' is not supported.", reason("""{"shapes":[{"type":"path","path":"M 0 0 L 1 1"}]}"""))
         assertEquals("Shape property 'label' is not supported.", reason("""{"shapes":[{"type":"line","x0":0,"x1":1,"y0":0,"y1":1,"label":{"text":"a"}}]}"""))
         assertEquals("Shapes and annotations must refer to an axis the chart draws.", reason("""{"annotations":[{"text":"a","x":1,"y":1,"xref":"x2"}]}"""))
-        assertEquals("Rotated annotation text is not supported.", reason("""{"annotations":[{"text":"a","x":1,"y":1,"textangle":-90}]}"""))
+        assertEquals("Annotation text can only turn by right angles.", reason("""{"annotations":[{"text":"a","x":1,"y":1,"textangle":45}]}"""))
+        assertNull(reason("""{"annotations":[{"text":"a","x":1,"y":1,"textangle":-90}]}"""))
         assertEquals("Shape coordinates must be finite values on their axes.", reason("""{"shapes":[{"type":"line","x0":"nope","x1":1,"y0":0,"y1":1}]}"""))
         assertEquals(
             "Shapes and annotations on log axes are not supported.",
