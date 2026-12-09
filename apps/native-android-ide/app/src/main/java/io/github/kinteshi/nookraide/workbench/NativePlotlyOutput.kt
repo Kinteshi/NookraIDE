@@ -72,6 +72,7 @@ import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -578,7 +579,11 @@ internal fun PlotlyChart(
                     },
             ) {
                 if (pie != null) {
+                    val paper = Rect(8.dp.toPx(), 8.dp.toPx(), size.width - 8.dp.toPx(), size.height - 8.dp.toPx())
+                    drawShapes(figure.shapes, below = true, geometry, paper, colors.onSurface)
                     drawPie(pie, hidden, geometry, measurer, style, figure.textPolicy, colors.onSurface)
+                    drawShapes(figure.shapes, below = false, geometry, paper, colors.onSurface)
+                    drawAnnotations(figure.annotations, geometry, paper, measurer, style, colors.onSurface)
                 } else {
                     val shown = view ?: PlotView(auto.first, auto.second)
                     drawCartesian(
@@ -764,6 +769,7 @@ private fun DrawScope.drawCartesian(
         }
     }
 
+    drawShapes(figure.shapes, below = true, geometry, fullArea, labelText)
     clipRect(area.left, area.top, area.right, area.bottom) {
         var previous: LineTrace? = null
         figure.traces.forEachIndexed { index, trace ->
@@ -807,6 +813,190 @@ private fun DrawScope.drawCartesian(
         }
     }
     colorbar?.let { drawColorBar(it, area, measurer, style) }
+    drawShapes(figure.shapes, below = false, geometry, fullArea, labelText)
+    drawAnnotations(figure.annotations, geometry, fullArea, measurer, style, labelText)
+}
+
+private fun refX(ref: PlotRef, value: Double, g: PlotGeometry, paper: Rect): Float = when (ref.kind) {
+    PlotRefKind.Data -> g.px(value)
+    PlotRefKind.Domain -> g.area.left + (value * g.area.width).toFloat()
+    PlotRefKind.Paper -> paper.left + (value * paper.width).toFloat()
+}
+
+private fun refY(ref: PlotRef, value: Double, g: PlotGeometry, paper: Rect): Float = when (ref.kind) {
+    PlotRefKind.Data -> g.py(value)
+    PlotRefKind.Domain -> g.area.bottom - (value * g.area.height).toFloat()
+    PlotRefKind.Paper -> paper.bottom - (value * paper.height).toFloat()
+}
+
+/** Plotly's dash patterns, which scale with the line width (at least 3 px). */
+internal fun plotDashIntervals(dash: String, width: Float): FloatArray? {
+    val unit = max(width, 3f)
+    return when (dash) {
+        "dot" -> floatArrayOf(unit, unit)
+        "dash" -> floatArrayOf(3 * unit, 3 * unit)
+        "longdash" -> floatArrayOf(5 * unit, 5 * unit)
+        "dashdot" -> floatArrayOf(3 * unit, unit, unit, unit)
+        "longdashdot" -> floatArrayOf(5 * unit, 2 * unit, unit, 2 * unit)
+        else -> null
+    }
+}
+
+private fun DrawScope.drawShapes(shapes: List<PlotShape>, below: Boolean, g: PlotGeometry, paper: Rect, defaultLine: Color) {
+    for (shape in shapes) {
+        if (shape.below != below) continue
+        val x0 = refX(shape.xRef, shape.x0, g, paper)
+        val x1 = refX(shape.xRef, shape.x1, g, paper)
+        val y0 = refY(shape.yRef, shape.y0, g, paper)
+        val y1 = refY(shape.yRef, shape.y1, g, paper)
+        if (!x0.isFinite() || !x1.isFinite() || !y0.isFinite() || !y1.isFinite()) continue
+        val strokeWidth = shape.lineWidth.dp.toPx()
+        val line = (shape.lineColor?.let(::Color) ?: defaultLine).let { it.copy(alpha = it.alpha * shape.opacity) }
+        val effect = plotDashIntervals(shape.dash, strokeWidth)?.let { PathEffect.dashPathEffect(it) }
+        val draw: DrawScope.() -> Unit = {
+            val bounds = Rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            when (shape.type) {
+                PlotShapeType.Line -> if (strokeWidth > 0f) {
+                    drawLine(line, Offset(x0, y0), Offset(x1, y1), strokeWidth, pathEffect = effect)
+                }
+                PlotShapeType.Rect, PlotShapeType.Circle -> {
+                    shape.fillColor?.let { fill ->
+                        val color = Color(fill).let { it.copy(alpha = it.alpha * shape.opacity) }
+                        if (shape.type == PlotShapeType.Rect) drawRect(color, bounds.topLeft, bounds.size)
+                        else drawOval(color, bounds.topLeft, bounds.size)
+                    }
+                    if (strokeWidth > 0f) {
+                        val stroke = Stroke(strokeWidth, pathEffect = effect)
+                        if (shape.type == PlotShapeType.Rect) drawRect(line, bounds.topLeft, bounds.size, style = stroke)
+                        else drawOval(line, bounds.topLeft, bounds.size, style = stroke)
+                    }
+                }
+            }
+        }
+        // Shapes on an axis are clipped to the plot, as plotly.js clips them; paper shapes may reach the margins.
+        if (shape.xRef.kind == PlotRefKind.Data || shape.yRef.kind == PlotRefKind.Data) {
+            clipRect(g.area.left, g.area.top, g.area.right, g.area.bottom) { draw() }
+        } else {
+            draw()
+        }
+    }
+}
+
+/**
+ * Where an annotation's text box of [size] sits around [at] (its arrow's tail, or its point without an arrow). As
+ * plotly.js does, `auto` anchors centre the box, except that a paper or domain annotation without an arrow takes the
+ * side nearest its position.
+ */
+internal fun annotationBox(annotation: PlotAnnotation, at: Offset, size: Size): Rect {
+    fun auto(fraction: Double, relative: Boolean): Float = when {
+        annotation.showArrow || !relative -> 0.5f
+        fraction <= 1.0 / 3 -> 0f
+        fraction >= 2.0 / 3 -> 1f
+        else -> 0.5f
+    }
+    val fx = when (annotation.xAnchor) {
+        "left" -> 0f
+        "right" -> 1f
+        "center" -> 0.5f
+        else -> auto(annotation.x, annotation.xRef.kind != PlotRefKind.Data)
+    }
+    val fy = when (annotation.yAnchor) {
+        "top" -> 0f
+        "bottom" -> 1f
+        "middle" -> 0.5f
+        else -> 1f - auto(annotation.y, annotation.yRef.kind != PlotRefKind.Data)
+    }
+    val left = at.x - fx * size.width
+    val top = at.y - fy * size.height
+    return Rect(left, top, left + size.width, top + size.height)
+}
+
+/** Where a line from [box]'s centre toward [target] leaves the box. */
+internal fun boxEdgeToward(box: Rect, target: Offset): Offset {
+    val centre = box.center
+    val dx = target.x - centre.x
+    val dy = target.y - centre.y
+    if (box.width <= 0f && box.height <= 0f || dx == 0f && dy == 0f || box.contains(target)) return centre
+    val tx = if (dx != 0f) box.width / 2f / abs(dx) else Float.POSITIVE_INFINITY
+    val ty = if (dy != 0f) box.height / 2f / abs(dy) else Float.POSITIVE_INFINITY
+    val t = min(min(tx, ty), 1f)
+    return Offset(centre.x + dx * t, centre.y + dy * t)
+}
+
+private fun DrawScope.drawAnnotations(
+    annotations: List<PlotAnnotation>,
+    g: PlotGeometry,
+    paper: Rect,
+    measurer: TextMeasurer,
+    style: TextStyle,
+    defaultColor: Color,
+) {
+    for (annotation in annotations) {
+        val shiftX = annotation.xShift.dp.toPx()
+        val shiftY = -annotation.yShift.dp.toPx()
+        val pointX = refX(annotation.xRef, annotation.x, g, paper)
+        val pointY = refY(annotation.yRef, annotation.y, g, paper)
+        if (!pointX.isFinite() || !pointY.isFinite()) continue
+        // plotly.js hides an annotation whose data position has scrolled out of the plot.
+        val onAxis = annotation.xRef.kind == PlotRefKind.Data || annotation.yRef.kind == PlotRefKind.Data
+        if (onAxis && !g.area.inflate(1f).contains(Offset(pointX, pointY))) continue
+        val head = Offset(pointX + shiftX, pointY + shiftY)
+        val tail = when {
+            !annotation.showArrow -> head
+            annotation.tailInData -> Offset(
+                refX(annotation.xRef, annotation.ax, g, paper) + shiftX,
+                refY(annotation.yRef, annotation.ay, g, paper) + shiftY,
+            )
+            else -> Offset(head.x + annotation.ax.toFloat().dp.toPx(), head.y + annotation.ay.toFloat().dp.toPx())
+        }
+        fun faded(color: Color) = color.copy(alpha = color.alpha * annotation.opacity)
+        val textColor = faded(annotation.fontColor?.let(::Color) ?: defaultColor)
+        val layout = annotation.text.takeIf(String::isNotEmpty)?.let { text ->
+            measurer.measure(
+                text,
+                style.copy(
+                    fontSize = (annotation.fontSize ?: 12f).sp,
+                    color = textColor,
+                    textAlign = when (annotation.align) {
+                        "left" -> TextAlign.Left
+                        "right" -> TextAlign.Right
+                        else -> TextAlign.Center
+                    },
+                ),
+            )
+        }
+        val pad = (annotation.borderPad + annotation.borderWidth).dp.toPx()
+        val boxSize = layout?.let { Size(it.size.width + 2 * pad, it.size.height + 2 * pad) } ?: Size.Zero
+        val box = annotationBox(annotation, tail, boxSize)
+        if (annotation.showArrow) {
+            val arrow = faded(annotation.arrowColor?.let(::Color) ?: defaultColor)
+            val width = annotation.arrowWidth.dp.toPx()
+            val start = boxEdgeToward(box, head)
+            drawLine(arrow, start, head, width)
+            val length = hypot(head.x - start.x, head.y - start.y)
+            if (annotation.arrowHead && length > 0f) {
+                val ux = (head.x - start.x) / length
+                val uy = (head.y - start.y) / length
+                val size = max(6.dp.toPx(), 3 * width)
+                val base = Offset(head.x - ux * size, head.y - uy * size)
+                drawPath(
+                    Path().apply {
+                        moveTo(head.x, head.y)
+                        lineTo(base.x - uy * size / 2, base.y + ux * size / 2)
+                        lineTo(base.x + uy * size / 2, base.y - ux * size / 2)
+                        close()
+                    },
+                    arrow,
+                )
+            }
+        }
+        if (layout == null) continue
+        annotation.backgroundColor?.let { drawRect(faded(Color(it)), box.topLeft, box.size) }
+        annotation.borderColor?.takeIf { annotation.borderWidth > 0f }?.let {
+            drawRect(faded(Color(it)), box.topLeft, box.size, style = Stroke(annotation.borderWidth.dp.toPx()))
+        }
+        drawText(layout, topLeft = Offset(box.left + pad, box.top + pad))
+    }
 }
 
 private fun textStyle(config: PlotTextConfig, policy: PlotTextPolicy, base: TextStyle, color: Color): TextStyle =

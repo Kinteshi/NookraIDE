@@ -3866,6 +3866,30 @@ installation was done.
 `git diff --check` passed. Clippy reports four pre-existing warnings in `tmpdir.rs` and `lib.rs`. Current local
 changes have no matching CI run.
 
+## 104. Native Plotly shapes and annotations (G53, part 1; 12-08; done locally)
+
+G53 is now delivered in parts (104 shapes/annotations, 105 multiple axes, 106 subplots/facets, 107 range controls),
+each keeping the plotly.js fallback for whatever it does not yet draw. This part draws `layout.shapes` of type
+`line`, `rect` and `circle` and `layout.annotations` natively on cartesian charts, and paper-referenced shapes and
+annotations on pies (such as the text in a donut's hole). That covers what plotly.py's `add_hline`, `add_vline`,
+`add_hrect`, `add_vrect`, `add_shape` and `add_annotation` write, including their `annotation_text` labels.
+
+Coordinates follow plotly.js: data references (`x`, `y`, the default) use the axis's dates or categories, `x domain`/
+`y domain` refer to the plot rectangle and `paper` to the plotting area. Shapes have line colour/width/dash, fill,
+opacity and above/below layers; data shapes are clipped to the plot. Annotations have pixel or data arrow tails,
+arrowheads, anchors including Plotly's `auto` rules, shifts, alignment, font size/colour, background, border and
+opacity; an annotation whose data position leaves the view is hidden, as plotly.js hides it. Data-referenced shapes and
+annotation positions stretch autorange. Path shapes, shape labels, pixel-sized shapes, rotated or click-to-show
+annotations, references to axes the chart does not draw, log-axis references and unknown properties keep plotly.js
+with a precise reason.
+
+**Found on second pass:** plotly.js defaults an omitted `xref`/`yref` to the first data axis (paper only without
+cartesian axes), not to the paper; the parser follows that. A path shape reported an unknown property rather than its
+unsupported type; type is now checked first.
+**Tests:** 496 app tests (494 passed, 2 skipped), `assembleDebug` and `git diff --check` passed; no daemon code changed. Focused `PlotlyFigureTest` cases cover plotly.py reference-line,
+region and annotation output, dates and categories, autorange, donut paper annotations, anchor and arrow placement,
+and fallback reasons. No tablet UI check was done; current local changes have no matching CI run.
+
 ## Backlog
 ### Open backlog (11-08)
 The current lists of what's open, in two: the general backlog, and the Aardink switch's until it's complete. The older
@@ -3904,7 +3928,7 @@ Grouped (11-08) so that what's cheaper done together is done together; the numbe
 | | G49 | Done in 101 | L | Native bar/heatmap/scatter/pie labels, generated `text_auto` attributes, text templates and info, placement, contrast, fit policy; reuses G48's formatter |
 | | G52 | Done in 102 | L | Native explicit ticks/formatting/units, linear equal-aspect axes, shared heatmap/scatter colour bounds, scatter marker size/symbol/opacity and data-unit error bars; unsupported combinations retain plotly.js |
 | | G51 | Done in 103 | L | Expanded native scatter click/box/lasso selection, original trace/point IDs, selected styling, Shift add/Ctrl toggle and clear; no kernel callback |
-| | G53 | – | L+ | Later, select scope: facets/subplots/additional axes, annotations/reference lines and range selectors; retain WebView until supported |
+| | G53 | 104 done; 105–107 open | L+ | In parts: shapes/annotations (104, done); multiple overlaying axes (105); subplots/facets (106); range slider/selector (107); retain WebView until supported |
 | | G55 | – | L+ | Later: native FigureWidget comm/events and Python linked-chart callbacks; depends on G51 event identities, separate from saved MIME figures |
 | | G54 | – | M to assess; L to extract | Later: standalone Compose chart library with separate Plotly adapter; after G47-G52 state/interaction/event contracts stabilize |
 | | G41 | Done in 76 | S | **Zero-download syntax highlighting via `com.aardarch:aardink-languages:0.10.0`** (user, 11-17). Done in batch 76 (with stability pass): wired `BuiltInLanguages` (20 languages, `PlainText` excluded) ahead of `tm4e` + Open VSX Grammar Packs (with `languagePackOffer` quiet for built-in files and `(built in)` noted in the pack picker), added `BuiltInSemanticTokenizer` (`lastRawResult` `ScanCache` preservation) while keeping `LanguageConfiguration` (`A14`) disabled, keyed Markdown side-preview editors by path, and mapped `SyntaxPalette` (`classic` / `materialYou`), `HighContrast` font styles, and `EditorThemeParser.fromJson` (imported JSON themes) onto Aardink `TokenType` entries |

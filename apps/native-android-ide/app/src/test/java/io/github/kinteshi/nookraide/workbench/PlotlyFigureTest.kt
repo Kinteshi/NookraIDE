@@ -346,13 +346,94 @@ class PlotlyFigureTest {
 
     @Test
     fun leavesWhatItCannotDrawToPlotlyJs() {
-        for (name in listOf("subplots", "scatter3d", "annotated", "animated", "violin")) {
+        for (name in listOf("subplots", "scatter3d", "animated", "violin")) {
             assertFalse(name, plotlyNativeSupported(json(name)))
             assertNull(name, plotlyFigure(json(name)))
         }
-        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4", "error_bars", "bubble", "heatmap")) {
+        for (name in listOf("line", "scatter_groups", "bar_category", "bar_group", "bar_stack", "bar_h", "bar_text", "histogram", "histogram_cat", "dates", "box", "pie", "log", "float_f4", "error_bars", "bubble", "heatmap", "annotated")) {
             assertTrue("$name: ${plotlyNativeSupportReason(json(name))}", plotlyNativeSupported(json(name)))
         }
+    }
+
+    @Test
+    fun readsReferenceLinesRegionsAndAnnotations() {
+        // What plotly.py's add_hline, add_vrect and add_annotation write.
+        val source = JsonParser.parseString(
+            """{"data":[{"type":"scatter","x":["2024-01-01","2024-01-03"],"y":[1,2]}],"layout":{
+              "shapes":[
+                {"type":"line","x0":0,"x1":1,"xref":"x domain","y0":5,"y1":5,"yref":"y","line":{"color":"red","dash":"dash","width":1}},
+                {"type":"rect","x0":"2024-01-02","x1":"2024-01-04","xref":"x","y0":0,"y1":1,"yref":"y domain","fillcolor":"green","opacity":0.25,"layer":"below","line":{"width":0}}
+              ],
+              "annotations":[
+                {"showarrow":false,"text":"limit","x":1,"xanchor":"right","xref":"x domain","y":5,"yanchor":"bottom","yref":"y"},
+                {"text":"<b>peak</b><br>here","x":"2024-01-03","y":2,"arrowcolor":"blue","font":{"size":14}}
+              ]}}""",
+        ).asJsonObject
+        assertNull(plotlyNativeSupportReason(source))
+        val figure = plotlyFigure(source)!!
+        val (line, region) = figure.shapes
+        assertEquals(PlotRef(PlotRefKind.Domain, "x"), line.xRef)
+        assertEquals(PlotRef(PlotRefKind.Data, "y"), line.yRef)
+        assertEquals("dash", line.dash)
+        assertTrue(region.below)
+        assertEquals(parsePlotDate("2024-01-04"), region.x1)
+        assertEquals(0.25f, region.opacity)
+        val (label, arrow) = figure.annotations
+        assertFalse(label.showArrow)
+        assertEquals("peak\nhere", arrow.text)
+        assertTrue(arrow.showArrow && arrow.arrowHead)
+        assertEquals(-30.0, arrow.ay, 0.0)
+        assertEquals(14f, arrow.fontSize)
+        // The reference line at y = 5 and the region's end stretch autorange to keep them in view.
+        val (x, y) = figure.autoRange(emptySet())
+        assertTrue(y.endInclusive >= 5.0)
+        assertTrue(x.endInclusive >= parsePlotDate("2024-01-04")!!)
+
+        val category = JsonParser.parseString(
+            """{"data":[{"type":"bar","x":["a","b","c"],"y":[1,2,3]}],"layout":{"shapes":[{"type":"line","x0":"b","x1":"c","y0":0,"y1":3}]}}""",
+        ).asJsonObject
+        assertEquals(1.0, plotlyFigure(category)!!.shapes.single().x0, 0.0)
+        val donut = JsonParser.parseString(
+            """{"data":[{"type":"pie","values":[1,2],"hole":0.5}],"layout":{"annotations":[{"text":"Total","x":0.5,"y":0.5,"showarrow":false}]}}""",
+        ).asJsonObject
+        assertEquals(PlotRefKind.Paper, plotlyFigure(donut)!!.annotations.single().xRef.kind)
+
+        fun reason(layout: String) = plotlyNativeSupportReason(
+            JsonParser.parseString("""{"data":[{"type":"scatter","x":[1,2],"y":[1,2]}],"layout":$layout}""").asJsonObject,
+        )
+        assertEquals("Shape type 'path' is not supported.", reason("""{"shapes":[{"type":"path","path":"M 0 0 L 1 1"}]}"""))
+        assertEquals("Shape property 'label' is not supported.", reason("""{"shapes":[{"type":"line","x0":0,"x1":1,"y0":0,"y1":1,"label":{"text":"a"}}]}"""))
+        assertEquals("Shapes and annotations must refer to an axis the chart draws.", reason("""{"annotations":[{"text":"a","x":1,"y":1,"xref":"x2"}]}"""))
+        assertEquals("Rotated annotation text is not supported.", reason("""{"annotations":[{"text":"a","x":1,"y":1,"textangle":-90}]}"""))
+        assertEquals("Shape coordinates must be finite values on their axes.", reason("""{"shapes":[{"type":"line","x0":"nope","x1":1,"y0":0,"y1":1}]}"""))
+        assertEquals(
+            "Shapes and annotations on log axes are not supported.",
+            reason("""{"yaxis":{"type":"log"},"shapes":[{"type":"line","x0":0,"x1":1,"y0":1,"y1":1}]}"""),
+        )
+        assertEquals(
+            "Shapes and annotations must refer to an axis the chart draws.",
+            plotlyNativeSupportReason(JsonParser.parseString("""{"data":[{"type":"pie","values":[1]}],"layout":{"shapes":[{"type":"line","xref":"x","x0":0,"x1":1,"y0":0,"y1":1}]}}""").asJsonObject),
+        )
+    }
+
+    @Test
+    fun placesAnnotationBoxesAndArrowsAsPlotlyDoes() {
+        val base = PlotAnnotation(
+            "a", PlotRef(PlotRefKind.Paper), PlotRef(PlotRefKind.Paper), 0.9, 0.1, showArrow = false, ax = 0.0, ay = 0.0,
+            tailInData = false, xAnchor = "auto", yAnchor = "auto", xShift = 0f, yShift = 0f, align = "center",
+            fontSize = null, fontColor = null, backgroundColor = null, borderColor = null, borderWidth = 0f,
+            borderPad = 0f, arrowColor = null, arrowWidth = 1f, arrowHead = true, opacity = 1f,
+        )
+        val size = androidx.compose.ui.geometry.Size(20f, 10f)
+        // A paper annotation near the bottom right without an arrow keeps to that corner.
+        assertEquals(Rect(80f, 90f, 100f, 100f), annotationBox(base, Offset(100f, 100f), size))
+        // With an arrow, or in data coordinates, auto anchors centre the box.
+        assertEquals(Rect(90f, 95f, 110f, 105f), annotationBox(base.copy(showArrow = true), Offset(100f, 100f), size))
+        assertEquals(Rect(90f, 95f, 110f, 105f), annotationBox(base.copy(xRef = PlotRef(PlotRefKind.Data, "x"), yRef = PlotRef(PlotRefKind.Data, "y")), Offset(100f, 100f), size))
+        assertEquals(Rect(100f, 90f, 120f, 100f), annotationBox(base.copy(xAnchor = "left", yAnchor = "bottom"), Offset(100f, 100f), size))
+        // Arrows start at the edge of the text box.
+        assertEquals(Offset(10f, 5f), boxEdgeToward(Rect(-10f, -5f, 10f, 5f), Offset(40f, 20f)))
+        assertEquals(Offset(0f, 0f), boxEdgeToward(Rect(-10f, -5f, 10f, 5f), Offset(1f, 1f)))
     }
 
     @Test

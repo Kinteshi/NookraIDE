@@ -21,8 +21,9 @@ import kotlin.math.roundToLong
 
 /*
  * A Plotly figure (`application/vnd.plotly.v1+json`) read into what the native chart draws: one cartesian plot of
- * scatter, bar, histogram, box and heatmap traces, or one pie. Anything else (subplots, 3D, maps, annotations,
- * animations and unsupported text semantics) is left to plotly.js: [plotlyFigure] returns null for it.
+ * scatter, bar, histogram, box and heatmap traces, or one pie, with line/rect/circle shapes and annotations. Anything
+ * else (subplots, 3D, maps, animations and unsupported text semantics) is left to plotly.js: [plotlyFigure] returns
+ * null for it.
  */
 
 enum class PlotAxisType { Linear, Log, Date, Category }
@@ -210,6 +211,8 @@ class PlotFigure(
     val hoverMode: PlotHoverMode = PlotHoverMode.Closest,
     val textPolicy: PlotTextPolicy = PlotTextPolicy(),
     val equalAspect: Boolean = false,
+    val shapes: List<PlotShape> = emptyList(),
+    val annotations: List<PlotAnnotation> = emptyList(),
 ) {
     /**
      * Places bars and boxes among the traces not [hidden], as Plotly leaves legend-only traces out of stacks and
@@ -283,6 +286,15 @@ class PlotFigure(
                 is PieTrace -> Unit
             }
         }
+        // As plotly.js does, shapes and annotations in data coordinates stretch autorange to stay in view.
+        for (shape in shapes) {
+            if (shape.xRef.kind == PlotRefKind.Data) { xr += shape.x0; xr += shape.x1 }
+            if (shape.yRef.kind == PlotRefKind.Data) { yr += shape.y0; yr += shape.y1 }
+        }
+        for (annotation in annotations) {
+            if (annotation.xRef.kind == PlotRefKind.Data) xr += annotation.x
+            if (annotation.yRef.kind == PlotRefKind.Data) yr += annotation.y
+        }
         fun ClosedFloatingPointRange<Double>.padded(pad: Boolean, zero: Boolean, type: PlotAxisType): ClosedFloatingPointRange<Double> {
             if (start == endInclusive) {
                 val half = if (type == PlotAxisType.Date) 86_400_000.0 else if (start == 0.0) 1.0 else abs(start) * 0.1
@@ -319,11 +331,284 @@ data class PlotInteractionConfig(
     val scrollZoom: Boolean = false,
 )
 
+enum class PlotRefKind { Data, Domain, Paper }
+
+/** What a shape or annotation coordinate is measured against: an axis's data, an axis's domain, or the paper. */
+data class PlotRef(val kind: PlotRefKind, val axis: String = "") {
+    companion object {
+        fun parse(text: String?, letter: Char): PlotRef? {
+            val value = text ?: return PlotRef(PlotRefKind.Data, "$letter")
+            if (value == "paper") return PlotRef(PlotRefKind.Paper)
+            val match = Regex("""($letter(?:[2-9]|[1-9]\d+)?)( domain)?""").matchEntire(value) ?: return null
+            return PlotRef(if (match.groupValues[2].isEmpty()) PlotRefKind.Data else PlotRefKind.Domain, match.groupValues[1])
+        }
+    }
+}
+
+enum class PlotShapeType { Line, Rect, Circle }
+
+/** A layout shape; data coordinates are already in axis coordinates (dates in ms, categories by index). */
+data class PlotShape(
+    val type: PlotShapeType,
+    val xRef: PlotRef,
+    val yRef: PlotRef,
+    val x0: Double,
+    val x1: Double,
+    val y0: Double,
+    val y1: Double,
+    val lineColor: Int?,
+    val lineWidth: Float,
+    val dash: String,
+    val fillColor: Int?,
+    val opacity: Float,
+    val below: Boolean,
+)
+
+/** A layout annotation; [ax]/[ay] are pixels unless [tailInData]. */
+data class PlotAnnotation(
+    val text: String,
+    val xRef: PlotRef,
+    val yRef: PlotRef,
+    val x: Double,
+    val y: Double,
+    val showArrow: Boolean,
+    val ax: Double,
+    val ay: Double,
+    val tailInData: Boolean,
+    val xAnchor: String,
+    val yAnchor: String,
+    val xShift: Float,
+    val yShift: Float,
+    val align: String,
+    val fontSize: Float?,
+    val fontColor: Int?,
+    val backgroundColor: Int?,
+    val borderColor: Int?,
+    val borderWidth: Float,
+    val borderPad: Float,
+    val arrowColor: Int?,
+    val arrowWidth: Float,
+    val arrowHead: Boolean,
+    val opacity: Float,
+)
+
+/** Shapes and annotations, read against the axes they refer to. */
+internal class PlotDecorations(val shapes: List<PlotShape>, val annotations: List<PlotAnnotation>)
+
+/** An axis as shapes and annotations see it: its type and category order. */
+internal class PlotRefAxis(val type: PlotAxisType, val categories: List<String>)
+
+private val SHAPE_KEYS = setOf(
+    "type", "x0", "x1", "y0", "y1", "xref", "yref", "line", "fillcolor", "opacity", "layer", "visible", "name",
+    "editable", "showlegend", "templateitemname", "xsizemode", "ysizemode", "fillrule",
+)
+private val ANNOTATION_KEYS = setOf(
+    "text", "x", "y", "xref", "yref", "showarrow", "ax", "ay", "axref", "ayref", "xanchor", "yanchor", "xshift",
+    "yshift", "align", "valign", "font", "bgcolor", "bordercolor", "borderwidth", "borderpad", "arrowcolor",
+    "arrowwidth", "arrowhead", "arrowsize", "arrowside", "standoff", "startstandoff", "opacity", "visible", "name",
+    "templateitemname", "textangle", "captureevents", "clicktoshow", "startarrowhead",
+)
+private const val MAX_DECORATIONS = 500
+
+/** A shape or annotation coordinate on [axis]: numbers as they are, dates parsed, categories by name or index. */
+private fun refCoordinate(element: JsonElement?, axis: PlotRefAxis?): Double? {
+    if (element == null || element.isJsonNull || !element.isJsonPrimitive) return null
+    val primitive = element.asJsonPrimitive
+    val value = when (axis?.type) {
+        null, PlotAxisType.Linear -> if (primitive.isNumber) primitive.asDouble else primitive.asString.trim().toDoubleOrNull()
+        PlotAxisType.Date -> if (primitive.isNumber) primitive.asDouble else parsePlotDate(primitive.asString)
+        PlotAxisType.Category -> if (primitive.isNumber) {
+            primitive.asDouble
+        } else {
+            axis.categories.indexOf(primitive.asString).takeIf { it >= 0 }?.toDouble()
+        }
+        PlotAxisType.Log -> null
+    }
+    return value?.takeIf(Double::isFinite)
+}
+
+/**
+ * Reads `layout.shapes` and `layout.annotations` against [axes] (by axis id, such as `x` or `y2`); `null` axes mean
+ * there is no cartesian plot, so only paper coordinates work. Returns a reason when a shape or annotation would not be
+ * drawn faithfully, otherwise the decorations.
+ */
+internal fun readPlotDecorations(layout: JsonObject, axes: Map<String, PlotRefAxis>?): Pair<String?, PlotDecorations?> {
+    fun list(key: String): List<JsonObject>? {
+        val element = layout.get(key) ?: return emptyList()
+        if (element.isJsonNull) return emptyList()
+        if (!element.isJsonArray) return null
+        return element.asJsonArray.map { item -> item.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: return null }
+    }
+    val shapeItems = list("shapes") ?: return "Layout shapes must be objects." to null
+    val annotationItems = list("annotations") ?: return "Layout annotations must be objects." to null
+    if (shapeItems.size + annotationItems.size > MAX_DECORATIONS) return "Too many shapes or annotations to draw natively." to null
+
+    fun ref(json: JsonObject, key: String, letter: Char): Pair<String?, PlotRef?> {
+        val element = json.get(key)
+        if (element != null && !element.isJsonNull && element.asStringOrNull() == null) return "Shape and annotation references must be strings." to null
+        // Without a cartesian plot, plotly.js has no axis to default to and uses the paper.
+        val text = element?.asStringOrNull() ?: if (axes == null) "paper" else null
+        val ref = PlotRef.parse(text, letter) ?: return "Reference '$text' is not supported." to null
+        if (ref.kind != PlotRefKind.Paper) {
+            val axis = axes?.get(ref.axis) ?: return "Shapes and annotations must refer to an axis the chart draws." to null
+            if (ref.kind == PlotRefKind.Data && axis.type == PlotAxisType.Log) {
+                return "Shapes and annotations on log axes are not supported." to null
+            }
+        }
+        return null to ref
+    }
+    fun coordinate(json: JsonObject, key: String, ref: PlotRef, default: Double? = null): Double? {
+        val element = json.get(key)
+        if (element == null || element.isJsonNull) return default
+        return if (ref.kind == PlotRefKind.Data) refCoordinate(element, axes?.get(ref.axis)) else refCoordinate(element, null)
+    }
+    fun color(element: JsonElement?): Pair<Boolean, Int?> {
+        if (element == null || element.isJsonNull) return true to null
+        val parsed = element.asStringOrNull()?.let(::parsePlotColor) ?: return false to null
+        return true to parsed
+    }
+    fun number(json: JsonObject, key: String, default: Double): Double? {
+        val element = json.get(key) ?: return default
+        if (element.isJsonNull) return default
+        return element.asDoubleOrNull()?.takeIf(Double::isFinite)
+    }
+
+    val shapes = mutableListOf<PlotShape>()
+    for (shape in shapeItems) {
+        val shapeType = shape.str("type") ?: "rect"
+        if (shapeType !in setOf("line", "rect", "circle")) return "Shape type '$shapeType' is not supported." to null
+        shape.keySet().firstOrNull { it !in SHAPE_KEYS }?.let { return "Shape property '$it' is not supported." to null }
+        val visible = shape.get("visible")
+        if (visible != null && !visible.isJsonNull && visible.asBooleanOrNull() == null) return "Shape visibility must be boolean." to null
+        if (visible?.asBooleanOrNull() == false) continue
+        val type = when (shapeType) {
+            "line" -> PlotShapeType.Line
+            "circle" -> PlotShapeType.Circle
+            else -> PlotShapeType.Rect
+        }
+        for (key in listOf("xsizemode", "ysizemode")) {
+            if (shape.str(key) !in setOf(null, "scaled")) return "Pixel-sized shapes are not supported." to null
+        }
+        if (shape.str("layer") !in setOf(null, "above", "below", "between")) return "This shape layer is not supported." to null
+        val (xReason, xRef) = ref(shape, "xref", 'x')
+        xReason?.let { return it to null }
+        val (yReason, yRef) = ref(shape, "yref", 'y')
+        yReason?.let { return it to null }
+        val x0 = coordinate(shape, "x0", xRef!!) ?: return "Shape coordinates must be finite values on their axes." to null
+        val x1 = coordinate(shape, "x1", xRef) ?: return "Shape coordinates must be finite values on their axes." to null
+        val y0 = coordinate(shape, "y0", yRef!!) ?: return "Shape coordinates must be finite values on their axes." to null
+        val y1 = coordinate(shape, "y1", yRef) ?: return "Shape coordinates must be finite values on their axes." to null
+        val line = shape.get("line")?.takeUnless(JsonElement::isJsonNull)?.let {
+            it.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: return "Shape lines must be objects." to null
+        }
+        line?.keySet()?.firstOrNull { it !in setOf("color", "width", "dash") }?.let { return "Shape line property '$it' is not supported." to null }
+        val (lineColorValid, lineColor) = color(line?.get("color"))
+        if (!lineColorValid) return "This shape line color is not supported." to null
+        val lineWidth = line?.let { number(it, "width", 2.0) } ?: if (line == null) 2.0 else return "Shape line width must be numeric." to null
+        if (lineWidth < 0) return "Shape line width must not be negative." to null
+        val dash = line?.get("dash")?.takeUnless(JsonElement::isJsonNull)?.let {
+            it.asStringOrNull()?.takeIf { dash -> dash in PLOT_DASHES } ?: return "This shape line dash is not supported." to null
+        } ?: "solid"
+        val (fillValid, fillColor) = color(shape.get("fillcolor"))
+        if (!fillValid) return "This shape fill color is not supported." to null
+        val opacity = number(shape, "opacity", 1.0)?.takeIf { it in 0.0..1.0 } ?: return "Shape opacity must be between 0 and 1." to null
+        shapes += PlotShape(
+            type, xRef, yRef, x0, x1, y0, y1, lineColor, lineWidth.toFloat(), dash, fillColor, opacity.toFloat(),
+            below = shape.str("layer") == "below" || shape.str("layer") == "between",
+        )
+    }
+
+    val annotations = mutableListOf<PlotAnnotation>()
+    for (annotation in annotationItems) {
+        annotation.keySet().firstOrNull { it !in ANNOTATION_KEYS }?.let { return "Annotation property '$it' is not supported." to null }
+        val visible = annotation.get("visible")
+        if (visible != null && !visible.isJsonNull && visible.asBooleanOrNull() == null) return "Annotation visibility must be boolean." to null
+        if (visible?.asBooleanOrNull() == false) continue
+        if ((annotation.get("textangle")?.asDoubleOrNull() ?: 0.0) != 0.0 || annotation.has("textangle") && annotation.get("textangle").asDoubleOrNull() == null) {
+            return "Rotated annotation text is not supported." to null
+        }
+        if (annotation.get("clicktoshow")?.let { !it.isJsonNull && it.asBooleanOrNull() != false } == true) {
+            return "Click-to-show annotations are not supported." to null
+        }
+        if (annotation.get("captureevents")?.asBooleanOrNull() == true) return "Annotation events are not supported." to null
+        if (annotation.str("arrowside") !in setOf(null, "end")) return "Annotation arrows must point at their target." to null
+        val (xReason, xRef) = ref(annotation, "xref", 'x')
+        xReason?.let { return it to null }
+        val (yReason, yRef) = ref(annotation, "yref", 'y')
+        yReason?.let { return it to null }
+        val x = coordinate(annotation, "x", xRef!!, 0.5) ?: return "Annotation coordinates must be finite values on their axes." to null
+        val y = coordinate(annotation, "y", yRef!!, 0.5) ?: return "Annotation coordinates must be finite values on their axes." to null
+        val showArrowElement = annotation.get("showarrow")
+        if (showArrowElement != null && !showArrowElement.isJsonNull && showArrowElement.asBooleanOrNull() == null) {
+            return "Annotation showarrow must be boolean." to null
+        }
+        val showArrow = showArrowElement?.asBooleanOrNull() ?: true
+        val axRef = annotation.str("axref") ?: "pixel"
+        val ayRef = annotation.str("ayref") ?: "pixel"
+        val tailInData = when {
+            axRef == "pixel" && ayRef == "pixel" -> false
+            axRef == xRef.axis && ayRef == yRef.axis && xRef.kind == PlotRefKind.Data && yRef.kind == PlotRefKind.Data -> true
+            else -> return "Annotation arrow tails must be in pixels or the annotation's data axes." to null
+        }
+        val ax = if (tailInData) coordinate(annotation, "ax", xRef, x) else number(annotation, "ax", -10.0)
+        val ay = if (tailInData) coordinate(annotation, "ay", yRef, y) else number(annotation, "ay", -30.0)
+        if (ax == null || ay == null) return "Annotation arrow offsets must be finite." to null
+        val xAnchor = annotation.str("xanchor") ?: "auto"
+        val yAnchor = annotation.str("yanchor") ?: "auto"
+        if (xAnchor !in setOf("auto", "left", "center", "right") || yAnchor !in setOf("auto", "top", "middle", "bottom")) {
+            return "This annotation anchor is not supported." to null
+        }
+        val align = annotation.str("align") ?: "center"
+        if (align !in setOf("left", "center", "right")) return "This annotation alignment is not supported." to null
+        val font = annotation.get("font")?.takeUnless(JsonElement::isJsonNull)?.let {
+            it.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: return "Annotation fonts must be objects." to null
+        }
+        font?.keySet()?.firstOrNull { it !in setOf("size", "color", "family") }?.let { return "Annotation font property '$it' is not supported." to null }
+        val fontSize = font?.get("size")?.takeUnless(JsonElement::isJsonNull)?.let {
+            it.asDoubleOrNull()?.takeIf { size -> size > 0 && size.isFinite() } ?: return "Annotation font size must be positive." to null
+        }
+        val (fontColorValid, fontColor) = color(font?.get("color"))
+        val (backgroundValid, background) = color(annotation.get("bgcolor"))
+        val (borderValid, border) = color(annotation.get("bordercolor"))
+        val (arrowValid, arrowColor) = color(annotation.get("arrowcolor"))
+        if (!fontColorValid || !backgroundValid || !borderValid || !arrowValid) return "This annotation color is not supported." to null
+        val numbers = listOf("xshift" to 0.0, "yshift" to 0.0, "borderwidth" to 1.0, "borderpad" to 1.0, "arrowwidth" to 1.0, "opacity" to 1.0)
+            .associate { (key, default) -> key to (number(annotation, key, default) ?: return "Annotation '$key' must be numeric." to null) }
+        if (numbers.getValue("opacity") !in 0.0..1.0) return "Annotation opacity must be between 0 and 1." to null
+        val arrowHead = annotation.get("arrowhead")?.takeUnless(JsonElement::isJsonNull)?.let {
+            it.asDoubleOrNull()?.takeIf { head -> head in 0.0..8.0 } ?: return "Annotation arrowhead must be 0 to 8." to null
+        } ?: 1.0
+        annotations += PlotAnnotation(
+            text = annotation.str("text")?.let(::plainPlotText).orEmpty(),
+            xRef = xRef, yRef = yRef, x = x, y = y,
+            showArrow = showArrow, ax = ax, ay = ay, tailInData = tailInData,
+            xAnchor = xAnchor, yAnchor = yAnchor,
+            xShift = numbers.getValue("xshift").toFloat(),
+            yShift = numbers.getValue("yshift").toFloat(),
+            align = align,
+            fontSize = fontSize?.toFloat(),
+            fontColor = fontColor,
+            backgroundColor = background,
+            borderColor = border,
+            borderWidth = numbers.getValue("borderwidth").toFloat().coerceAtLeast(0f),
+            borderPad = numbers.getValue("borderpad").toFloat().coerceAtLeast(0f),
+            arrowColor = arrowColor,
+            arrowWidth = numbers.getValue("arrowwidth").toFloat().coerceAtLeast(0.1f),
+            arrowHead = arrowHead > 0.0,
+            opacity = numbers.getValue("opacity").toFloat(),
+        )
+    }
+    return null to PlotDecorations(shapes, annotations)
+}
+
+/** Plotly's named dash patterns. */
+val PLOT_DASHES = setOf("solid", "dot", "dash", "longdash", "dashdot", "longdashdot")
+
 // Support ---------------------------------------------------------------------------------------------------------
 
 private val NATIVE_TYPES = setOf("scatter", "scattergl", "bar", "histogram", "box", "heatmap", "pie")
 private val UNSUPPORTED_LAYOUT = listOf(
-    "annotations", "shapes", "images", "updatemenus", "sliders", "geo", "mapbox", "map", "scene", "polar",
+    "images", "updatemenus", "sliders", "geo", "mapbox", "map", "scene", "polar",
     "ternary", "smith", "grid",
 )
 
@@ -880,6 +1165,11 @@ fun plotlyNativeSupportReason(figure: JsonObject): String? {
     if (heatmapTraces.size > 1 && (sharedColorAxis == null || heatmapTraces.any { it.str("coloraxis") != sharedColorAxis })) {
         return "Multiple heatmaps need one shared color axis."
     }
+    val decorationAxes = if ("pie" in types) null else mapOf(
+        "x" to PlotRefAxis(xTypeForAspect, if (xTypeForAspect == PlotAxisType.Category) categories(layout.obj("xaxis") ?: JsonObject(), xData) else emptyList()),
+        "y" to PlotRefAxis(yTypeForAspect, if (yTypeForAspect == PlotAxisType.Category) categories(layout.obj("yaxis") ?: JsonObject(), yData) else emptyList()),
+    )
+    readPlotDecorations(layout, decorationAxes).first?.let { return it }
     if ("pie" in types && hoverMode !in setOf(PlotHoverMode.Closest, PlotHoverMode.Off)) return "Shared hover modes are not supported for pie charts."
     if (hoverMode != PlotHoverMode.Closest && hoverMode != PlotHoverMode.Off && types.any { it == "box" || it == "heatmap" }) {
         return "Shared hover modes are not supported for box or heatmap traces."
@@ -1149,6 +1439,7 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
     val showLegendSetting = layout.get("showlegend")?.asBooleanOrNull()
 
     if (traces.size == 1 && traces[0].str("type") == "pie") {
+        val pieDecorations = readPlotDecorations(layout, null).second ?: return null
         val trace = traces.single()
         val rows = Values.of(trace.get("values")).let { v -> DoubleArray(v.size) { v.number(it) ?: Double.NaN } }
         val rowLabels = trace.get("labels")?.let(Values::of)?.let { v -> List(rows.size) { v.string(it) ?: "$it" } }
@@ -1193,6 +1484,8 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
             layout.get("height")?.asDoubleOrNull()?.toInt(),
             hoverMode = hoverMode(layout) ?: PlotHoverMode.Closest,
             textPolicy = textPolicy,
+            shapes = pieDecorations.shapes,
+            annotations = pieDecorations.annotations,
         )
     }
 
@@ -1408,6 +1701,10 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         )
     }
     val legendTraces = read.count { it.showLegend && it !is HeatmapTrace }
+    val decorations = readPlotDecorations(
+        layout,
+        mapOf("x" to PlotRefAxis(xType, xCategories), "y" to PlotRefAxis(yType, yCategories)),
+    ).second ?: return null
     return PlotFigure(
         title,
         axis(xLayout, xType, xCategories),
@@ -1429,6 +1726,8 @@ private fun readFigure(figure: JsonObject): PlotFigure? {
         hoverMode = hoverMode(layout) ?: PlotHoverMode.Closest,
         textPolicy = textPolicy,
         equalAspect = supportedEqualAspect(layout) == true,
+        shapes = decorations.shapes,
+        annotations = decorations.annotations,
     ).also { plot -> plot.arrange(plot.traces.indices.filter { plot.traces[it].hidden }.toSet()) }
 }
 
