@@ -1,0 +1,1 @@
+{"data":[{"y":[1,2],"type":"scatter","xaxis":"x","yaxis":"y"},{"y":[2,1],"type":"scatter","xaxis":"x2","yaxis":"y2"}],"layout":{"xaxis":{"anchor":"y","domain":[0.0,0.45]},"yaxis":{"anchor":"x","domain":[0.0,1.0]},"xaxis2":{"anchor":"y2","domain":[0.55,1.0]},"yaxis2":{"anchor":"x2","domain":[0.0,1.0]}}}

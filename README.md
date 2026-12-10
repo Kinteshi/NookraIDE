@@ -66,6 +66,23 @@ such as one in Documents, on a USB drive or synced by another app, as the worksp
 find in files and the file actions work there without the guest. Terminals, language servers, Copilot, Git and
 debugging run in the guest, so they're only there when it's connected.
 
+### Markdown and notebook charts
+
+In current source builds, ordinary Markdown previews are drawn natively and follow the editor when opened beside it.
+Previews that need HTML rendering keep the WebView. Supported Plotly notebook outputs are interactive native charts.
+Use the output's **Open in plot viewer** action for a full-screen chart, then **Share** to send its current view as a PNG.
+Native hover honors closest, x/y and unified modes, off, and supported hover-info/templates with custom data and
+numeric/date formatting. Native bar, heatmap, scatter and pie labels support common Plotly text templates, placement,
+and readable mark contrast; dense labels are bounded and fitted to the chart. Figures needing unsupported chart,
+hover, label or scientific semantics are still shown with plotly.js in the notebook, with the reason shown beside the
+fallback. Native charts also honor explicit axis ticks and units, linear equal-aspect plots, shared colour ranges,
+scatter marker sizes/symbols/opacity and data-unit error bars when those settings are supported. Expanded scatter
+charts also offer click, box and lasso selection of source points. Selection is local to the chart, with Shift to add,
+Ctrl to toggle, and a clear-selection control. Reference lines and regions, annotations, and secondary or free
+overlaying y/x axes (such as `make_subplots` with `secondary_y`), and subplots and facets (`make_subplots`, plotly
+express `facet_col`/`facet_row`) with linked axes are drawn natively too, as are the x range slider and, on date
+axes, range-selector buttons.
+
 ## Updating
 
 For installations with the former QuireCode app ID, Nookra IDE installs as a **separate app**: Android does not

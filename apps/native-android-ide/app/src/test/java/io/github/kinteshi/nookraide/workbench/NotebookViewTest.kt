@@ -40,6 +40,16 @@ class NotebookViewTest {
     }
 
     @Test
+    fun unsupportedPlotlyKeepsWebFallbackAndExplainsWhyNativeIsUnavailable() {
+        val output = JsonParser.parseString(
+            """{"output_type":"display_data","data":{"$PLOTLY_MIME":{"data":[{"type":"scatter","x":[1],"y":[2]}],"layout":{"dragmode":"select"}}}}""",
+        ).asJsonObject
+        val figure = output.getAsJsonObject("data").getAsJsonObject(PLOTLY_MIME)
+        assertEquals(listOf(OutputView.PlotlyWeb), outputViews(output))
+        assertEquals("This drag mode is not supported.", plotlyNativeSupportReason(figure))
+    }
+
+    @Test
     fun stickyHeadersNameTheCellByItsFirstLine() {
         assertEquals("import numpy as np", cellHeadline(NotebookCell("a", CellType.Code, "\n  import numpy as np\nx = 1")))
         assertEquals("Results", cellHeadline(NotebookCell("b", CellType.Markdown, "## Results\ntext")))

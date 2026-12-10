@@ -11,6 +11,19 @@ import org.junit.Test
 
 class RichOutputsTest {
     @Test
+    fun readsAPngsSizeFromItsHeaderOnly() {
+        // A 1×1 PNG's start, wrapped as nbformat sometimes stores it; then a JPEG's start.
+        val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\nCAYAAAAfFcSJAAAADUlEQVR42mNk"
+        assertEquals(1 to 1, pngSize(png))
+        val wide = java.util.Base64.getEncoder().encodeToString(
+            byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 13, 10, 26, 10, 0, 0, 0, 13, 'I'.code.toByte(), 'H'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte(), 0, 0, 3, 32, 0, 0, 2, 88),
+        )
+        assertEquals(800 to 600, pngSize(wide))
+        assertEquals(null, pngSize("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsL"))
+        assertEquals(null, pngSize("iVBORw0K"))
+    }
+
+    @Test
     fun svgLatexAndJsonOutputsGetTheirViews() {
         val output = JsonParser.parseString(
             """{"output_type":"display_data","data":{"text/plain":"<Figure>","image/svg+xml":"<svg/>","text/latex":"\\(x^2\\)","application/json":{"a":1}}}""",

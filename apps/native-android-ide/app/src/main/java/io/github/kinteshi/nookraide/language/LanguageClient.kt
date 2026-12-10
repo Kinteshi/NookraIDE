@@ -71,6 +71,10 @@ class LanguageClient(
     private val openedDocuments = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var semanticTokenTypes: List<String> = emptyList()
     @Volatile private var semanticTokenModifiers: List<String> = emptyList()
+    @Volatile var supportsSemanticTokensRange = false
+        private set
+    @Volatile var supportsSemanticTokensFull = false
+        private set
     @Volatile private var workspaceRoot: String? = null
     @Volatile var isReady: Boolean = false
         private set
@@ -134,6 +138,7 @@ class LanguageClient(
         private set
     /** Called when the server asks for fresh inlay hints (`workspace/inlayHint/refresh`). */
     @Volatile var inlayHintRefreshListener: (() -> Unit)? = null
+    @Volatile var semanticTokensRefreshListener: (() -> Unit)? = null
     private val diagnosticPulls = ConcurrentHashMap<String, Boolean>()
     @Volatile var messageListener: ((String) -> Unit)? = null
     /** Receives notifications this client does not handle itself, such as Copilot status. */
@@ -164,11 +169,13 @@ class LanguageClient(
         return connection.start(tool, rootPath, env = env).thenCompose {
             request("initialize", initializeParams(rootPath, options)).thenApply { initializeResult ->
                 val capabilities = initializeResult.asJsonObject.getAsJsonObject("capabilities")
-                val semanticProvider = capabilities?.getAsJsonObject("semanticTokensProvider")
+                val semanticProvider = capabilities?.get("semanticTokensProvider")?.takeIf { it.isJsonObject }?.asJsonObject
                 val legend = semanticProvider?.getAsJsonObject("legend")
                 semanticTokenTypes = legend?.getAsJsonArray("tokenTypes")?.mapNotNull { it.asString }.orEmpty()
                 semanticTokenModifiers =
                     legend?.getAsJsonArray("tokenModifiers")?.mapNotNull { it.asString }.orEmpty()
+                supportsSemanticTokensRange = semanticProvider?.provides("range") == true
+                supportsSemanticTokensFull = semanticProvider?.provides("full") == true
                 pullDiagnostics = capabilities?.has("diagnosticProvider") == true
                 val signatureProvider = capabilities?.get("signatureHelpProvider")?.takeIf { it.isJsonObject }?.asJsonObject
                 fun characters(name: String) = signatureProvider?.getAsJsonArray(name)?.mapNotNull { it.takeIf { c -> c.isJsonPrimitive }?.asString }?.toSet().orEmpty()
@@ -395,13 +402,19 @@ class LanguageClient(
     fun workspaceSymbols(query: String): CompletableFuture<JsonElement> =
         request("workspace/symbol", JsonObject().apply { addProperty("query", query) })
 
-    fun semanticTokens(path: String): CompletableFuture<List<EditorDecoration>> {
+    fun semanticTokens(path: String, range: LspRange? = null): CompletableFuture<List<EditorDecoration>> {
+        val requestedRange = range?.takeIf { supportsSemanticTokensRange }
         val tokenTypes = semanticTokenTypes
-        if (tokenTypes.isEmpty()) return CompletableFuture.completedFuture(emptyList())
-        return request("textDocument/semanticTokens/full", JsonObject().apply {
+        val tokenModifiers = semanticTokenModifiers
+        if (tokenTypes.isEmpty() || (requestedRange == null && !supportsSemanticTokensFull)) {
+            return CompletableFuture.completedFuture(emptyList())
+        }
+        val method = if (requestedRange != null) "range" else "full"
+        return request("textDocument/semanticTokens/$method", JsonObject().apply {
             add("textDocument", JsonObject().apply { addProperty("uri", fileUri(path)) })
+            requestedRange?.let { add("range", gson.toJsonTree(it)) }
         }).thenApply { result ->
-            decodeSemanticTokens(result, tokenTypes, semanticTokenModifiers)
+            decodeSemanticTokens(result, tokenTypes, tokenModifiers)
         }
     }
 
@@ -469,8 +482,12 @@ class LanguageClient(
                 val shown = uri != null && showDocumentHandler?.invoke(uri) == true
                 CompletableFuture.completedFuture(JsonObject().apply { addProperty("success", shown) })
             }
-            "workspace/inlayHint/refresh", "workspace/codeLens/refresh", "workspace/semanticTokens/refresh" -> {
+            "workspace/inlayHint/refresh", "workspace/codeLens/refresh" -> {
                 inlayHintRefreshListener?.invoke()
+                CompletableFuture.completedFuture(JsonNull.INSTANCE)
+            }
+            "workspace/semanticTokens/refresh" -> {
+                semanticTokensRefreshListener?.invoke()
                 CompletableFuture.completedFuture(JsonNull.INSTANCE)
             }
             "window/workDoneProgress/create", "client/registerCapability", "client/unregisterCapability" ->

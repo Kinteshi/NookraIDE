@@ -6,9 +6,13 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,7 +61,12 @@ private class PlotState(val dark: Boolean, var figure: JsonObject, var drawn: Js
 /** One Plotly figure; interactive (hover, zoom) inside a sandboxed WebView. */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-internal fun PlotlyOutput(figure: JsonObject, dark: Boolean, modifier: Modifier = Modifier) {
+internal fun PlotlyOutput(
+    figure: JsonObject,
+    dark: Boolean,
+    modifier: Modifier = Modifier,
+    nativeFallbackReason: String? = null,
+) {
     // Plotly's layout height is in CSS px, which WebView maps to dp.
     val height = figure.getAsJsonObject("layout")?.get("height")?.takeIf { it.isJsonPrimitive }?.asInt?.coerceIn(200, 1200) ?: 450
     fun redraw(view: WebView, state: PlotState) {
@@ -65,35 +74,45 @@ internal fun PlotlyOutput(figure: JsonObject, dark: Boolean, modifier: Modifier 
         state.drawn = state.figure
         view.evaluateJavascript("avfRender(${scriptJson(state.figure)})", null)
     }
-    AndroidView(
-        factory = { context ->
-            WebView(context).apply {
-                setBackgroundColor(AndroidColor.TRANSPARENT)
-                settings.javaScriptEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.cacheMode = WebSettings.LOAD_DEFAULT
-                webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView, url: String?) {
-                        val state = view.tag as? PlotState ?: return
-                        state.loaded = true
-                        // A figure that changed while the page was loading.
-                        redraw(view, state)
+    Column(modifier.fillMaxWidth()) {
+        AndroidView(
+            factory = { context ->
+                WebView(context).apply {
+                    setBackgroundColor(AndroidColor.TRANSPARENT)
+                    settings.javaScriptEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.cacheMode = WebSettings.LOAD_DEFAULT
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView, url: String?) {
+                            val state = view.tag as? PlotState ?: return
+                            state.loaded = true
+                            // A figure that changed while the page was loading.
+                            redraw(view, state)
+                        }
                     }
                 }
-            }
-        },
-        update = { view ->
-            val state = view.tag as? PlotState
-            if (state == null || state.dark != dark) {
-                view.tag = PlotState(dark, figure, drawn = figure)
-                view.loadDataWithBaseURL("https://avf-studio.invalid/", plotlyPage(figure, dark), "text/html", "utf-8", null)
-            } else if (state.figure !== figure) {
-                state.figure = figure
-                redraw(view, state)
-            }
-        },
-        onRelease = WebView::destroy,
-        modifier = modifier.fillMaxWidth().height(height.dp).background(Color.Transparent, RoundedCornerShape(6.dp)),
-    )
+            },
+            update = { view ->
+                val state = view.tag as? PlotState
+                if (state == null || state.dark != dark) {
+                    view.tag = PlotState(dark, figure, drawn = figure)
+                    view.loadDataWithBaseURL("https://avf-studio.invalid/", plotlyPage(figure, dark), "text/html", "utf-8", null)
+                } else if (state.figure !== figure) {
+                    state.figure = figure
+                    redraw(view, state)
+                }
+            },
+            onRelease = WebView::destroy,
+            modifier = Modifier.fillMaxWidth().height(height.dp).background(Color.Transparent, RoundedCornerShape(6.dp)),
+        )
+        nativeFallbackReason?.let {
+            Text(
+                "Native rendering unavailable: $it Showing this figure with plotly.js.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp, top = 4.dp),
+            )
+        }
+    }
 }

@@ -124,6 +124,7 @@ import io.github.kinteshi.nookraide.editor.EditorConfig
 import io.github.kinteshi.nookraide.editor.EditorSelection
 import io.github.kinteshi.nookraide.editor.EditorSurface
 import io.github.kinteshi.nookraide.editor.LineMarks
+import io.github.kinteshi.nookraide.editor.VisibleLines
 import io.github.kinteshi.nookraide.editor.editorProblems
 import io.github.kinteshi.nookraide.editor.problemLines
 import io.github.kinteshi.nookraide.editor.selectionStart
@@ -429,6 +430,10 @@ class WorkbenchController(private val context: Context) {
     private var lastHandledKey: Pair<Long, Int>? = null
     private val scheduledDraftWrites = mutableMapOf<String, ScheduledFuture<*>>()
     private val scheduledOutlineRefreshes = mutableMapOf<String, ScheduledFuture<*>>()
+    private var semanticViewport: VisibleLines? = null
+    private var semanticRequest: Any? = null
+    private var semanticRefreshPending = false
+    private val semanticRefresh = Runnable { requestSemanticTokens() }
     private var scheduledServerStop: ScheduledFuture<*>? = null
     private var scheduledChatStop: ScheduledFuture<*>? = null
     private var scheduledAutoSave: ScheduledFuture<*>? = null
@@ -535,6 +540,7 @@ class WorkbenchController(private val context: Context) {
         set(value) {
             val previous = activePathState
             activePathState = value
+            if (previous != value) resetSemanticRefresh()
             // files.autoSave onFocusChange: switching tabs saves the one left behind (text or notebook).
             if (previous != null && previous != value && settings.autoSave == AutoSaveMode.OnFocusChange) {
                 post { autoSave(previous) }
@@ -914,6 +920,11 @@ class WorkbenchController(private val context: Context) {
                 languageFeaturesRevision++
             }
         }
+        client.semanticTokensRefreshListener = {
+            post {
+                if (activePath?.let(::languageClientFor) === client) scheduleSemanticRefresh()
+            }
+        }
     }
 
     private fun bindChatAgent() {
@@ -934,6 +945,7 @@ class WorkbenchController(private val context: Context) {
 
     fun dispose() {
         stopStatsPolling()
+        resetSemanticRefresh()
         transferCancelled.set(true)
         transfers.shutdownNow()
         editorSubscription.close()
@@ -1004,8 +1016,17 @@ class WorkbenchController(private val context: Context) {
         val previousLintRules = settings.pythonLintRules
         val previousInlayHints = settings.inlayHints
         val previousCodeLens = settings.codeLens
+        val previousSemanticHighlighting = settings.semanticHighlighting
         userSettings = next
         updateLanguageSettings()
+        if (settings.semanticHighlighting != previousSemanticHighlighting) {
+            resetSemanticRefresh()
+            if (settings.semanticHighlighting) {
+                scheduleSemanticRefresh()
+            } else {
+                activePath?.takeIf(editorHost::isOpen)?.let { editorHost.setDecorations(it, emptyList()) }
+            }
+        }
         editorSurface?.applyConfig(editorConfig())
         refreshEditorProblems()
         terminals.forEach { /* font size is read by the composable */ }
@@ -3006,6 +3027,37 @@ class WorkbenchController(private val context: Context) {
     fun toggleBlame() {
         updateSetting(WorkbenchSettings.GIT_BLAME, !settings.gitBlame)
         if (!settings.gitBlame) blameLines = emptyMap()
+    }
+
+    /** A file's text as the Git index has it: the base of the editor's change lane (`scm.diffDecorations`). */
+    data class GitBaseline(val path: String, val text: String)
+
+    var gitBaseline by mutableStateOf<GitBaseline?>(null)
+        private set
+    private var gitBaselinePath: String? = null
+
+    /**
+     * Rebuilds the change lane's base for [path] from the saved text and its unstaged `git diff`, so no new daemon
+     * request is needed. Untracked files get none, as in VS Code; so does a file the diff no longer fits.
+     */
+    fun loadGitBaseline(path: String) {
+        val root = guestWorkspace?.trimEnd('/')?.plus("/")
+        val document = documents.firstOrNull { it.path == path }
+        val saved = document?.savedText
+        val repo = gitStatus
+        val relative = root?.let { path.removePrefix(it) }
+        if (!settings.diffDecorations || root == null || !path.startsWith(root) || path in notebooks || document?.binary != false ||
+            saved == null || repo == null || repo.entries.any { it.path == relative && it.status == GitFileStatus.Untracked }
+        ) {
+            gitBaselinePath = null
+            gitBaseline = null
+            return
+        }
+        gitBaselinePath = path
+        runGit(null, GitOperation.DiffFile(relative!!, false)) { result ->
+            if (gitBaselinePath != path) return@runGit
+            gitBaseline = (result as? GitResult.Diff)?.let { reversePatch(saved, it.patch) }?.let { GitBaseline(path, it) }
+        }
     }
 
     fun answerGitPrompt(prompt: GitEvent.Prompt, answer: String?) {
@@ -6487,7 +6539,8 @@ class WorkbenchController(private val context: Context) {
             pendingNavigation = null
         }
         if (newlyBound) {
-            activeDocument?.let(::refreshSemanticTokens)
+            resetSemanticRefresh()
+            scheduleSemanticRefresh()
             refreshEditorProblems()
         }
     }
@@ -6552,6 +6605,15 @@ class WorkbenchController(private val context: Context) {
             is EditorEvent.ViewportChanged -> post {
                 editorViewportTick++
                 hideHoverCard()
+                if (activePath == event.uri && settings.semanticHighlighting &&
+                    languageClientFor(event.uri)?.let { it.isReady && it.supportsSemanticTokensRange } == true
+                ) {
+                    val viewport = editorHost.viewport(event.uri)
+                    if (viewport != semanticViewport) {
+                        semanticViewport = viewport
+                        scheduleSemanticRefresh()
+                    }
+                }
             }
             is EditorEvent.FocusChanged -> post {
                 if (event.focused) focusArea = FocusArea.Editor else if (focusArea == FocusArea.Editor) focusArea = FocusArea.Other
@@ -6659,6 +6721,7 @@ class WorkbenchController(private val context: Context) {
         if (onDevice(path)) return
         languageClientsFor(path).filter { it.isReady }.forEach { client -> client.didChange(path, version, text) }
         if (copilot.language.isReady) copilot.language.didChange(path, version, text)
+        post { if (activePath == path) scheduleSemanticRefresh(delayMs = 500) }
     }
 
     private fun notifyDocumentClosed(path: String) {
@@ -6726,7 +6789,10 @@ class WorkbenchController(private val context: Context) {
                         notifyDocumentOpened(document)
                         if (activePath == document.path) {
                             refreshOutline(document)
-                            refreshSemanticTokens(document)
+                            if (client === languageClientFor(document.path)) {
+                                resetSemanticRefresh()
+                                scheduleSemanticRefresh()
+                            }
                             scheduleFoldingRanges(document.path, delayMs = 0)
                             languageFeaturesRevision++
                         }
@@ -6789,28 +6855,76 @@ class WorkbenchController(private val context: Context) {
         activeDocument?.let { document ->
             ensureLanguageServers(document.path)
             refreshOutline(document)
-            refreshSemanticTokens(document)
+            scheduleSemanticRefresh()
             scheduleFoldingRanges(document.path, delayMs = 0)
         }
         if (copilot.language.isReady) copilot.didFocus(activePath)
     }
 
-    private fun refreshSemanticTokens(document: DocumentSession) {
+    private fun resetSemanticRefresh() {
+        mainHandler.removeCallbacks(semanticRefresh)
+        semanticViewport = null
+        semanticRequest = null
+        semanticRefreshPending = false
+    }
+
+    private fun scheduleSemanticRefresh(delayMs: Long = 120) {
         if (!settings.semanticHighlighting) return
-        val client = languageClientFor(document.path)
+        semanticRefreshPending = false
+        mainHandler.removeCallbacks(semanticRefresh)
+        mainHandler.postDelayed(semanticRefresh, delayMs)
+    }
+
+    private fun visibleSemanticRange(viewport: VisibleLines, surface: EditorSurface): LspRange? {
+        val lastDocumentLine = surface.lineCount - 1
+        val last = minOf(viewport.last, lastDocumentLine)
+        if (viewport.first !in 0..last) return null
+        val end = if (last < lastDocumentLine) LspPosition(last + 1, 0) else LspPosition(last, surface.lineText(last).length)
+        return LspRange(LspPosition(viewport.first, 0), end)
+    }
+
+    private fun requestSemanticTokens() {
+        semanticRefreshPending = false
+        if (!settings.semanticHighlighting) return
+        val document = activeDocument ?: return
+        val path = document.path
+        val surface = editorSurface ?: return
+        val client = languageClientFor(path)
         // A server that just started gets the file once its start completes, which refreshes again;
         // asking before that fails ("trying to get AST for non-added document", clangd).
-        if (client?.isReady != true || !client.isOpen(document.path)) return
-        client.semanticTokens(document.path).whenComplete { decorations, error ->
+        if (client?.isReady != true || !client.isOpen(path) || !editorHost.isOpen(path)) return
+        val viewport = if (client.supportsSemanticTokensRange) {
+            editorHost.viewport(path)?.also { semanticViewport = it } ?: return
+        } else {
+            if (!client.supportsSemanticTokensFull) return
+            null
+        }
+        val range = viewport?.let { visibleSemanticRange(it, surface) ?: return }
+        // While a request is running, keep at most one settled refresh for the newest viewport.
+        if (semanticRequest != null) {
+            semanticRefreshPending = true
+            return
+        }
+        val request = Any()
+        semanticRequest = request
+        val version = document.version
+        client.semanticTokens(path, range).whenComplete { decorations, error ->
             post {
-                if (activePath != document.path || editorHost.selection(document.path) == null) return@post
-                // LSP ContentModified (-32801): the server saw a newer edit; the next refresh repaints.
-                if ((error?.cause as? JsonRpcException)?.code == -32801) return@post
-                if (error != null) {
-                    status = "Semantic highlighting failed: ${error.cause?.message ?: error.message}"
-                } else {
-                    editorHost.setDecorations(document.path, decorations)
+                if (semanticRequest !== request) return@post
+                semanticRequest = null
+                if (settings.semanticHighlighting && activeDocument === document && document.version == version &&
+                    editorSurface === surface && editorHost.isOpen(path) && languageClientFor(path) === client &&
+                    client.isReady && client.isOpen(path) && (viewport == null || editorHost.viewport(path) == viewport)
+                ) {
+                    val failure = error?.cause ?: error
+                    when {
+                        // ContentModified: the server saw a newer edit; the next refresh repaints.
+                        failure == null -> editorHost.setDecorations(path, decorations)
+                        (failure as? JsonRpcException)?.code != -32801 ->
+                            status = "Semantic highlighting failed: ${failure.message}"
+                    }
                 }
+                if (semanticRefreshPending) requestSemanticTokens()
             }
         }
     }
@@ -6822,10 +6936,7 @@ class WorkbenchController(private val context: Context) {
                 {
                     post {
                         synchronized(scheduledOutlineRefreshes) { scheduledOutlineRefreshes.remove(path) }
-                        documents.firstOrNull { it.path == path }?.let { document ->
-                            refreshOutline(document)
-                            refreshSemanticTokens(document)
-                        }
+                        documents.firstOrNull { it.path == path }?.let(::refreshOutline)
                     }
                 },
                 500,
@@ -8624,7 +8735,8 @@ class WorkbenchController(private val context: Context) {
     fun onTouchpadPinch(event: android.view.MotionEvent): Boolean {
         if (!settings.pinchToZoom) return false
         editorSurface?.touchpadPinch(event)?.let { return it }
-        if (fontZoomAreas.values.none { it.contains(androidx.compose.ui.geometry.Offset(event.x, event.y)) }) return false
+        val at = androidx.compose.ui.geometry.Offset(event.x, event.y)
+        if (fontZoomAreas.values.none { it.contains(at) } || OwnZoomAreas.contains(at)) return false
         touchpadPinchFactor(event)?.let(::pinchZoom)
         if (event.actionMasked == android.view.MotionEvent.ACTION_UP || event.actionMasked == android.view.MotionEvent.ACTION_CANCEL) endPinchZoom()
         return true
@@ -10457,25 +10569,37 @@ class WorkbenchController(private val context: Context) {
     // Plot viewer -------------------------------------------------------------------------------
 
     /** The plot viewer's notebook (or Interactive window) and which of its plots it shows. */
-    data class PlotViewerState(val session: NotebookSession, val index: Int)
+    data class PlotViewerState(
+        val session: NotebookSession,
+        val index: Int,
+        val nativePlotly: Boolean,
+        val imageOnlyIndex: Int? = null,
+    )
 
     var plotViewer by mutableStateOf<PlotViewerState?>(null)
         private set
 
-    fun openPlotViewer(session: NotebookSession, cell: NotebookCell, outputIndex: Int) {
-        val index = notebookPlots(session.notebook.cells).indexOfFirst { it.cellId == cell.id && it.outputIndex == outputIndex }
-        plotViewer = PlotViewerState(session, index.coerceAtLeast(0))
+    fun openPlotViewer(session: NotebookSession, cell: NotebookCell, outputIndex: Int, imageOnly: Boolean) {
+        val nativePlotly = !imageOnly || (settings.renderPlotly && settings.nativePlotly)
+        val index = notebookPlots(session.notebook.cells, nativePlotly)
+            .indexOfFirst { it.cellId == cell.id && it.outputIndex == outputIndex }
+        if (index < 0) {
+            status = "This output is not available in the plot viewer"
+            return
+        }
+        plotViewer = PlotViewerState(session, index, nativePlotly, imageOnlyIndex = index.takeIf { imageOnly })
     }
 
     /** "Jupyter: Show Plot Viewer": the newest plot of the active notebook or Interactive window. */
     fun showPlotViewer() {
         val session = activeNotebook ?: activeInteractive ?: shownInteractive
-        val count = session?.let { notebookPlots(it.notebook.cells).size } ?: 0
+        val nativePlotly = settings.renderPlotly && settings.nativePlotly
+        val count = session?.let { notebookPlots(it.notebook.cells, nativePlotly).size } ?: 0
         if (session == null || count == 0) {
             status = "No plots in this notebook yet"
             return
         }
-        plotViewer = PlotViewerState(session, count - 1)
+        plotViewer = PlotViewerState(session, count - 1, nativePlotly)
     }
 
     fun showPlot(index: Int) {

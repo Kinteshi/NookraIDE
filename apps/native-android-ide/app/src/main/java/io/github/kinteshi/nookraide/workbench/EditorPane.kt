@@ -235,6 +235,11 @@ private fun EditorOverlays(controller: WorkbenchController) {
     LaunchedEffect(controller.settings.gitBlame, controller.activePath, controller.workspaceRoot) {
         if (controller.settings.gitBlame) controller.activePath?.let(controller::loadBlame)
     }
+    // A new status follows every save and Git operation, so the change lane's base follows it.
+    LaunchedEffect(controller.settings.diffDecorations, controller.activePath, controller.gitStatus) {
+        if (controller.settings.diffDecorations && controller.gitStatus == null && !controller.gitNotARepository) controller.refreshGitStatus()
+        controller.activePath?.let(controller::loadGitBaseline)
+    }
     AardinkNextEditCard(controller)
     AardinkSuggestionList(controller)
     AardinkParameterHints(controller)

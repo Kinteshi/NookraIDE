@@ -21,6 +21,15 @@ object TouchpadPinch {
 }
 
 /**
+ * Window areas that zoom their own content (native charts): pinches and Ctrl with the wheel there are theirs, not
+ * the font's. Touched on the main thread only.
+ */
+object OwnZoomAreas {
+    val areas = mutableMapOf<Any, androidx.compose.ui.geometry.Rect>()
+    fun contains(point: androidx.compose.ui.geometry.Offset) = areas.values.any { it.contains(point) }
+}
+
+/**
  * How much a touchpad pinch event scales since the last one. The gesture's scale axis reads 0 on
  * the Tab S11 (its touchpads don't declare it), so the span between the pinch's two pointers
  * gives it instead.
@@ -52,11 +61,14 @@ fun Modifier.editorFontZoom(controller: WorkbenchController): Modifier {
     // A touchpad pinch over this area (see [TouchpadPinch]) zooms it too.
     val area = remember { Any() }
     DisposableEffect(controller) { onDispose { controller.fontZoomAreas.remove(area) } }
-    return onGloballyPositioned { controller.fontZoomAreas[area] = it.boundsInWindow() }.pointerInput(pinch, wheel) {
+    val placed = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
+    return onGloballyPositioned { controller.fontZoomAreas[area] = it.boundsInWindow(); placed[0] = it }.pointerInput(pinch, wheel) {
         awaitPointerEventScope {
             var zooming = false
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
+                val coordinates = placed[0]
+                if (!zooming && coordinates != null && coordinates.isAttached && event.changes.any { OwnZoomAreas.contains(coordinates.localToWindow(it.position)) }) continue
                 if (event.type == PointerEventType.Scroll) {
                     if (wheel && event.keyboardModifiers.isCtrlPressed) {
                         val delta = event.changes.sumOf { it.scrollDelta.y.toDouble() }

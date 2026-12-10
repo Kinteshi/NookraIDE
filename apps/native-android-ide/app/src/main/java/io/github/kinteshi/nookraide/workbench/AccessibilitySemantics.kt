@@ -157,7 +157,7 @@ internal fun cellOutputDescription(
             OutputView.Image -> "plot image"
             OutputView.Svg -> "SVG image"
             OutputView.Table -> "table"
-            OutputView.Plotly -> "Plotly chart"
+            OutputView.Plotly, OutputView.PlotlyWeb -> "Plotly chart"
             OutputView.Vega -> "Vega chart"
             OutputView.Latex -> "formula"
             OutputView.Html -> "HTML"

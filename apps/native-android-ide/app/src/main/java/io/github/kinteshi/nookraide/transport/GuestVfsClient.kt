@@ -73,6 +73,12 @@ class GuestVfsClient(
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(),
 ) : GuestVfs, Closeable {
     private val requestIds = AtomicLong(0)
+    /**
+     * Answers complete here rather than on OkHttp's reader thread: what callers chain on them (decoding a file, the
+     * document cache's disk reads and writes, a Replace All) would otherwise hold up every frame behind them, language
+     * server and terminal output included. One thread keeps the answers in their order.
+     */
+    private val completions = Executors.newSingleThreadExecutor { task -> Thread(task, "nookra-vfs-answers").apply { isDaemon = true } }
     private val pending = ConcurrentHashMap<Long, CompletableFuture<IncomingPacket>>()
     private val pendingRpcStarts = ConcurrentHashMap<UUID, CompletableFuture<RpcEvent.Started>>()
     private val rpcEventListeners = ConcurrentHashMap<UUID, (RpcEvent) -> Unit>()
@@ -599,11 +605,21 @@ class GuestVfsClient(
     }
 
     private fun complete(requestId: Long, packet: IncomingPacket) {
-        pending.remove(requestId)?.complete(packet)
+        val request = pending.remove(requestId) ?: return
+        answer { request.complete(packet) }
     }
 
     private fun completeExceptionally(requestId: Long, error: Throwable) {
-        pending.remove(requestId)?.completeExceptionally(error)
+        val request = pending.remove(requestId) ?: return
+        answer { request.completeExceptionally(error) }
+    }
+
+    private fun answer(block: () -> Unit) {
+        try {
+            completions.execute(block)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            block() // closed: nobody is waiting long
+        }
     }
 
     private fun failPending(error: Throwable) {
@@ -644,6 +660,7 @@ class GuestVfsClient(
         rpcEventListeners.clear()
         ptyListeners.clear()
         scheduler.shutdownNow()
+        completions.shutdown()
         http.dispatcher.executorService.shutdown()
     }
 }

@@ -159,6 +159,24 @@ class GuestVfsClientTest {
     }
 
     @Test
+    fun answersCompleteOffTheSocketReaderSoChainedWorkCannotStallOtherTraffic() {
+        val server = okhttp3.mockwebserver.MockWebServer()
+        val answer = java.util.concurrent.CountDownLatch(1)
+        server.enqueue(okhttp3.mockwebserver.MockResponse().withWebSocketUpgrade(ProtocolEchoListener(answer)))
+        server.start()
+        val client = GuestVfsClient()
+        try {
+            client.connect(server.url("/ws").toString().replaceFirst("http", "ws"), "session-token").get(5, TimeUnit.SECONDS)
+            val thread = client.roots().thenApply { Thread.currentThread().name }
+            answer.countDown()
+            assertEquals("nookra-vfs-answers", thread.get(5, TimeUnit.SECONDS))
+        } finally {
+            client.close()
+            runCatching { server.shutdown() }
+        }
+    }
+
+    @Test
     fun clientCompletesVfsRequestAndCanReconnectAfterSocketClose() {
         val server = okhttp3.mockwebserver.MockWebServer()
         val firstListener = ProtocolEchoListener()
@@ -218,7 +236,7 @@ class GuestVfsClientTest {
     }
 }
 
-private class ProtocolEchoListener : WebSocketListener() {
+private class ProtocolEchoListener(private val answerWhen: java.util.concurrent.CountDownLatch? = null) : WebSocketListener() {
     @Volatile var socket: WebSocket? = null
 
     override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
@@ -239,6 +257,7 @@ private class ProtocolEchoListener : WebSocketListener() {
                 packArrayHeader(0)
             })
         } else {
+            answerWhen?.await(5, TimeUnit.SECONDS)
             val payload = packet.field("Vfs").field("RootsReq")
             val requestId = payload.field("req_id").asIntegerValue().asLong()
             webSocket.send(responsePacket("Vfs", "RootsRes") {

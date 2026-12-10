@@ -21,6 +21,9 @@ jobs:
       # The daemon's search runs ripgrep, as the guest has it; one test searches.
       - run: sudo apt-get install -y ripgrep
       - run: cargo test -p avf-daemon -p avf-protocol
+        env:
+          # Parallel tests can inherit another test's writable script fd just before exec (ETXTBSY).
+          RUST_TEST_THREADS: "1"
 
   app:
     name: App tests, debug build, notices
@@ -38,12 +41,12 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
-      - run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+      - run: sdkmanager "platforms;android-37.1" "build-tools;37.0.0"
       - uses: gradle/actions/setup-gradle@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Unit tests and a debug build
         working-directory: apps/native-android-ide
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --info
       - name: Third-party notices are current
         run: |
           python3 scripts/third-party-notices.py

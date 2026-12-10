@@ -499,6 +499,7 @@ private fun LazyListScope.files(controller: WorkbenchController, settings: Workb
         }
     }
     item { SwitchRow(Icons.Outlined.Rule, "Git marks", "Changed files in colour with their letter (M, U, A, D, ! for a conflict); their folders in colour", settings.gitDecorations) { set(WorkbenchSettings.GIT_DECORATIONS, it) } }
+    item { SwitchRow(Icons.Outlined.Rule, "Changes in the gutter", "Bars beside the line numbers for lines added, changed or deleted since the last stage or commit", settings.diffDecorations) { set(WorkbenchSettings.DIFF_DECORATIONS, if (it) "all" else "none") } }
     item { SwitchRow(Icons.Outlined.History, "Git blame on the cursor's line", "Who last changed the line and when, faintly at its end (saved files; Git: Toggle Blame Editor Decoration)", settings.gitBlame) { set(WorkbenchSettings.GIT_BLAME, it) } }
     item { SwitchRow(Icons.Outlined.ErrorOutline, "Problem marks", "Files with errors or warnings in red or yellow with their count", settings.problemDecorations) { set(WorkbenchSettings.PROBLEM_DECORATIONS, it) } }
     item { Section("Tabs and files") }
@@ -639,7 +640,16 @@ private fun LazyListScope.notebooks(settings: WorkbenchSettings, set: SetSetting
             set(WorkbenchSettings.LIVE_WIDGETS, it)
         }
     }
-    item { SwitchRow(Icons.Outlined.InsertChart, "Draw Plotly figures", "Interactive charts in cell outputs; loads plotly.js from cdn.plot.ly the first time", settings.renderPlotly) { set(WorkbenchSettings.RENDER_PLOTLY, it) } }
+    item { SwitchRow(Icons.Outlined.InsertChart, "Draw Plotly figures", "Interactive charts in cell outputs; off shows their picture or text", settings.renderPlotly) { set(WorkbenchSettings.RENDER_PLOTLY, it) } }
+    item {
+        ChoiceRow(
+            Icons.Outlined.InsertChart,
+            "Plotly renderer",
+            "Native draws line, scatter, bar, histogram, box, heatmap and pie charts in the app (tap for values, pinch to zoom, legend to filter); the rest, and everything with plotly.js, loads it from cdn.plot.ly the first time",
+            listOf("native" to "Native, plotly.js for the rest", "webview" to "Always plotly.js"),
+            if (settings.nativePlotly) "native" else "webview",
+        ) { set(WorkbenchSettings.PLOTLY_RENDERER, it) }
+    }
     item {
         SwitchRow(Icons.Outlined.Refresh, "Plotly figures update in place", "display(fig, display_id=True) and its update() redraw one figure; applies to kernels started from now on", settings.plotlyDisplayIds) {
             set(WorkbenchSettings.PLOTLY_DISPLAY_IDS, it)

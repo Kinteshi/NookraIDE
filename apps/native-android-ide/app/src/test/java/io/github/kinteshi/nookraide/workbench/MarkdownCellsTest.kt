@@ -5,6 +5,7 @@ import androidx.compose.ui.text.LinkAnnotation
 import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,6 +41,17 @@ class MarkdownCellsTest {
         assertTrue(hasRawHtml(MarkdownRenderer.parse("Text <br> more")))
         assertTrue(hasRawHtml(MarkdownRenderer.parse("<div align=\"center\">x</div>")))
         assertFalse(hasRawHtml(MarkdownRenderer.parse("# Title\n\n- a **b**\n")))
+    }
+
+    @Test
+    fun filePreviewsKeepSourceLinesAndFallBackForWebContent() {
+        fun blocks(text: String) = nativeMarkdownPreviewBlocks(text, MarkdownRenderer.parse(text))
+
+        val native = blocks("# Title\n\nA `\$literal\$`.\n\n![Local image](plot.png)")!!
+        assertEquals(listOf(0, 2, 4), native.map { it.sourceSpans.first().lineIndex })
+        assertNull(blocks("Text <br> more"))
+        assertNull(blocks("Math: \$x^2\$"))
+        assertNull(blocks("Text ![Inline image](plot.png) more"))
     }
 
     @Test

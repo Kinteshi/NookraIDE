@@ -36,6 +36,65 @@ class DiffModelsGitTest {
     }
 
     @Test
+    fun reversesAPatchToTheTextItWasMadeFrom() {
+        val old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+        val new = "a\nB\nc\nd\ne\nf\ng\nh\nj\nk"
+        val diff = """
+            @@ -1,10 +1,10 @@
+             a
+            -b
+            +B
+             c
+             d
+             e
+             f
+             g
+             h
+            -i
+             j
+            +k
+            \ No newline at end of file
+        """.trimIndent() + "\n"
+        assertEquals(old, reversePatch(new, diff))
+        assertEquals(new, reversePatch(new, ""))
+        // The editor moved on since the diff: no lane rather than a wrong one.
+        assertNull(reversePatch("x\n" + new, diff))
+    }
+
+    @Test
+    fun reversesRealGitDiffs() {
+        val dir = kotlin.io.path.createTempDirectory("reverse-patch").toFile()
+        fun git(vararg args: String): String? = runCatching {
+            val process = ProcessBuilder("git", *args).directory(dir).redirectErrorStream(true).start()
+            process.inputStream.bufferedReader().readText().also { process.waitFor() }
+        }.getOrNull()
+        org.junit.Assume.assumeNotNull(git("--version"))
+        try {
+            val random = kotlin.random.Random(90)
+            repeat(60) { case ->
+                val base = List(random.nextInt(0, 40)) { "line ${random.nextInt(12)}" }
+                val edited = base.toMutableList()
+                repeat(random.nextInt(1, 6)) {
+                    when (random.nextInt(3)) {
+                        0 -> edited.add(random.nextInt(edited.size + 1), "new ${random.nextInt(99)}")
+                        1 -> if (edited.isNotEmpty()) edited.removeAt(random.nextInt(edited.size))
+                        else -> if (edited.isNotEmpty()) edited[random.nextInt(edited.size)] = "changed $case"
+                    }
+                }
+                fun text(lines: List<String>) = lines.joinToString("\n") + if (lines.isNotEmpty() && random.nextBoolean()) "\n" else ""
+                val oldText = text(base)
+                val newText = text(edited)
+                dir.resolve("old").writeText(oldText)
+                dir.resolve("new").writeText(newText)
+                val patch = git("diff", "--no-index", "--no-color", "--no-ext-diff", "old", "new")!!
+                assertEquals("case $case\n$patch", oldText, reversePatch(newText, patch))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun readsBlameAndStashes() {
         val hash = "a".repeat(40)
         val blame = """

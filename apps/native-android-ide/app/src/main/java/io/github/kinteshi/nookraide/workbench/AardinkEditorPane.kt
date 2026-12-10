@@ -135,6 +135,7 @@ internal fun AardinkEditorView(controller: WorkbenchController, document: Docume
     val theme = remember(syntax, registry, colors, dark) { AardinkSyntax.editorTheme(syntax, registry, colors, dark) }
     // Code in hover, signature help and a suggestion's details, coloured by its fence's language.
     val fenceTokenizers = remember(registry) { AardinkSyntax.fenceTokenizerProvider(registry) }
+    val baseline = controller.gitBaseline?.takeIf { it.path == document.path }?.text
     // The mouse resting on a word: what Aardink's hover tracking saw is taken (so it shows no card of its own) and the
     // workbench's card shows there. After the editor's own pointer handling, which runs first in this pass.
     val pointerScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -169,6 +170,7 @@ internal fun AardinkEditorView(controller: WorkbenchController, document: Docume
                     )
                 },
             languageService = service,
+            savedText = baseline.orEmpty(),
             foldState = surface.foldState,
             foldingProvider = surface.foldingProvider,
             // The workbench's problems: handed over, so the editor doesn't ask the service for its own.
@@ -177,7 +179,7 @@ internal fun AardinkEditorView(controller: WorkbenchController, document: Docume
                 softWrap = config.wordWrap,
                 showLineNumbers = config.lineNumbers,
                 showFoldMarkers = config.folding,
-                showDiffMarkers = false,
+                showDiffMarkers = baseline != null,
                 quickSuggestions = settings.quickSuggestions && !ownList,
                 tabSize = config.tabSize,
                 insertSpaces = config.insertSpaces,

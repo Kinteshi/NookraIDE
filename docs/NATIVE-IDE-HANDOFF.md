@@ -1,16 +1,43 @@
 # Native IDE (Track B) — handoff
 
-Last updated: 2026-11-22 (UTC). Read this first when resuming. The batch plan and its status are in [NATIVE-IDE-BATCHES.md](NATIVE-IDE-BATCHES.md). Scope decisions are in
+Last updated: 2026-12-06 (UTC). Read this first when resuming. The batch plan and its status are in [NATIVE-IDE-BATCHES.md](NATIVE-IDE-BATCHES.md). Scope decisions are in
 [NATIVE-ANDROID-IDE-SPEC.md](NATIVE-ANDROID-IDE-SPEC.md) under "Scope reset (2026-10-23)". How work is done here (Material You,
 the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONTRIBUTING.md). For agents: how to work with the maintainer, the device's hard rules and the lessons so far are in [AGENT-GUIDE.md](AGENT-GUIDE.md).
 
-## Current state (2026-11-22)
+## Current state (2026-12-06)
 
 * **Rebrand and publication:** Nookra IDE replaces QuireCode, with the Collected fragments icon. Batch 87 changed the
   app ID, daemon command and configuration path. The sanitized `Kinteshi/NookraIDE` repository is public; the
   `Kinteshi/NookraIDE-private-archive` remains private. The new app is a separate Android installation; its old private
   data does not transfer automatically. The maintainer confirmed trademark clearance on 11-22.
-* **Progress:** batches 1–89 are recorded complete (41 was exploration with no app change); **batch 82** (`G9` accessibility + `G10` automated on-device goldens), **batch 83** (`G8` binary buffers, media, pickers, `Play`, third-party `html-manager`/`anywidget`, saved `metadata.widgets`), **batch 84** (`G1` + `G2` post-flip performance pass: `225.8–236.7 MB` PSS, `11.4 ms` median / `13.0 ms` p95 injected key-to-frame), and **batch 85** (`G12` Antigravity CLI v1.5.12 replacing Gemini CLI, `G16` AVF `pm grant` + `VirtualMachineManager` runtime probe passing on `SM-X930`, and `G18` dropped) were unit-tested and checked on the tablet. **Batches 86–88** completed the full rebrand and public-source/release-readiness pass. **Batch 89** migrated the tablet guest, restored pairing and revalidated all five accessibility/golden scenarios.
+* **Progress:** **batches 90–92** moved to Aardink 0.12.1 with the Git change lane, improved transport and notebook image
+  responsiveness, and added native Plotly charts. **Batch 93** rechecked Compose 1.13 on the tablet: all five golden
+  and accessibility scenarios passed. Remaining physical or guest-specific checks are tracked under A21 and A22.
+  **Batch 94** added native Markdown file previews and full-screen native Plotly with PNG export; **batch 95** moved
+  the single-file Git diff dialog to Aardink; **batch 96** requests visible semantic tokens from servers with range support.
+  The tablet's Dev app passed the Markdown routing, PNG sharing, Git hunk navigation and staging, range-only LSP,
+  and A19 hover checks using a disposable host daemon. **Batch 97** added a saved-output Plotly sample and completed
+  A22's paired renderer comparison under one verified guest load: p95 was 12 ms native and 13 ms plotly.js, while
+  PSS was 290,015 KB and 314,733 KB respectively. This short single-device run is indicative, not a general
+  performance claim. **Batch 98** researched native Plotly follow-ups and registered G47-G55. **Batch 99** implements
+  G50/G47: native compatibility reasons are surfaced beside the plotly.js fallback, supported static/scroll/drag
+  configuration and fixed axes are respected, and chart state is shared between inline and expanded views using output
+  identity, `uirevision` and trace `uid`. The expanded viewer has an on-demand zoom/pan/box-zoom/autoscale/reset menu;
+  ordinary inline dragging remains notebook scrolling. **Batch 100** implements G48 hover modes, trace-specific
+  hover-info, common hover templates/customdata and bounded numeric/date formatting. **Batch 101** implements G49
+  native bar/heatmap/scatter/pie labels, generated `text_auto` templates, placement, formatting, contrast and fit
+  policy; unsupported label semantics retain plotly.js with an explanation. **Batch 102** implements G52 scientific
+  fidelity: explicit axis ticks and units, linear equal-aspect geometry, shared colour normalization, per-point
+  scatter marker sizing/symbols/opacity, and scatter error bars, with explicit fallback for unsupported combinations.
+  **Batch 103** implements G51: expanded scatter click/box/lasso selection with source trace/point identities,
+  add/remove/clear behavior, and selected-point styling; widget callbacks remain out of scope. The tablet UI was not
+  checked for batches 100–103. G53 is delivered in parts: **batch 104** draws shapes (reference lines and regions)
+  and annotations natively; **batch 105** draws secondary and free overlaying axes with per-axis ranges, grouping,
+  gestures and hover; **batch 106** draws subplots and facets with matched axes, turned facet labels and legend
+  groups; **batch 107** draws the x range slider and range-selector buttons, completing G53. Anything not yet drawn
+  keeps plotly.js with a reason. The tablet UI was not checked for 104–107, and current local changes have no
+  matching CI run. **Next: a tablet UI check of the G53 charts**, then a G55 follow-up or G54 assessment. Widget callbacks and eventual
+  library extraction remain separate scopes.
 * **What's open:** [Open backlog](NATIVE-IDE-BATCHES.md#open-backlog-11-08), in two lists: the remaining general
   backlog and the Aardink switch's, which replaces this file's old "Remaining" list.
 * **Release 0.1.0:** the public [v0.1.0 release](https://github.com/Kinteshi/NookraIDE/releases/tag/v0.1.0) was
@@ -19,8 +46,8 @@ the engine seam, batches, testing on the device) is in [CONTRIBUTING.md](../CONT
   including the expected signing-certificate check. The release contains the signed APK, ARM64 and x86_64 daemons,
   installer and checksums. Trademark clearance was confirmed by the maintainer, and `main` is protected.
 * **Offline & remote features (batches 62–75):** file sharing/import/export (group 9, batch 62), Tailscale daemon hardening (batch 63), device folder workspaces without a guest (batch 64), paired device management UI (batch 65), guest folders kept offline with sync, offline Explorer, Quick Open, and offline search (batch 66), offline/device-only previews, images, hex view, snippets, and kernel-less notebook editing (batch 67, completing G29), and Troubleshoot port-vs-daemon probing + Tailscale split-tunneling guidance, Cloudflare Tunnel (`--tunnel`, public TLS), and router port forwarding (batch 68, completing G30 and G31); batch 69 fixed issues from review. Batch 70 implements and verifies G33/G34 (connection kinds and ordering, Recent origins and connection-scoped workspace/cache state). Batch 71 implements and verifies G39/G38 (workspace-first launch/offline recovery, explicit Reconnect, Work offline, workspace-switch confirmation, route-aware Troubleshoot, and TCP-probe-backed forwarding checks). Batch 74 implements and verifies G35/G36 (guided Add a connection wizard, live Tailscale status, copy/share host commands, daemon QR output, CameraX+ZXing scanner, and clipboard offer). Batch 75 implements and verifies G37/G32 (multi-route profiles, automatic route failover, `pair --all`, per-profile preferred route in Settings, and encrypted Cloudflare Access service token headers).
-* **The switch to Aardink:** [AARDINK-SWITCH-PLAN.md](AARDINK-SWITCH-PLAN.md). All phases are done (batches 42 to 57), now pinned to Aardink 0.10.0 (batch 72) with native `0.10.0` features adopted (batch 73), `A7` concluded (11-17), and `aardink-languages:0.10.0` prioritized ahead of `tm4e` (batch 76): **Aardink is the editor**; sora-editor was removed in batch 57, and `tm4e` serves as fallback for languages beyond Aardink's 20 built-ins. The workbench's own Material You cards are drawn over Aardink from its geometry (batch 54). Review each Aardink release against the plan (its "Release reviews"). Requests to Aardink are drafted or listed, not filed.
-* **Tablet:** on 11-22, the old guest configuration and service were migrated to `~/.config/nookra` and `nookra.service`; the old `quirecode.service` was disabled. The installer refreshed the guest tools with the maintainer's approval. After an approved Terminal restart restored port forwarding, the Android-side `/health` probe returned HTTP 200 and Nookra IDE Dev paired successfully. The approved golden run passed all five scenarios; the app was paired again afterward and left on the empty `~/Projects/b88` test workspace. The guest was not reset, user project files were not opened, and the former apps remain installed.
+* **The switch to Aardink:** [AARDINK-SWITCH-PLAN.md](AARDINK-SWITCH-PLAN.md). All phases are done (batches 42 to 57), now pinned to Aardink 0.12.1 (batch 90: `compileSdk` 37.1, Compose 1.13, the Git change lane; tablet rechecks are A21), after 0.10.0 (batch 72) with native `0.10.0` features adopted (batch 73), `A7` concluded (11-17), and `aardink-languages:0.10.0` prioritized ahead of `tm4e` (batch 76): **Aardink is the editor**; sora-editor was removed in batch 57, and `tm4e` serves as fallback for languages beyond Aardink's 20 built-ins. The workbench's own Material You cards are drawn over Aardink from its geometry (batch 54). Review each Aardink release against the plan (its "Release reviews"). Requests to Aardink are drafted or listed, not filed.
+* **Tablet:** on 11-22, the old guest configuration and service were migrated to `~/.config/nookra` and `nookra.service`; the old `quirecode.service` was disabled. The installer refreshed the guest tools with the maintainer's approval. After an approved Terminal restart restored port forwarding, the Android-side `/health` probe returned HTTP 200 and Nookra IDE Dev paired successfully. The approved golden run passed all five scenarios; the app was paired again afterward and left on the empty `~/Projects/b88` test workspace. For batch 97, Dev remains paired and connected to the guest with the user-requested sample open at `~/Projects/nookra-plotly-a22-20261205`; its first chart is back on the native renderer. The sample and saved connection are intentionally retained. The temporary load worker and screenshots were removed; the guest was not reset and user project files were not opened.
 
 ## Where things are
 
@@ -43,7 +70,12 @@ cargo test -p avf-daemon -p avf-protocol
 PATH=$HOME/.cargo/bin:$PATH cargo zigbuild --release -p avf-daemon --target aarch64-unknown-linux-gnu.2.28
 ```
 
-At last code run (batch 87): 455 app unit tests (453 passed and 2 opt-in live-host/device tests skipped when unset), 156 daemon/protocol tests, debug and release assemble, ARM64 `zigbuild`, and clippy passed (four pre-existing warnings). The batch 89 device run passed all five accessibility/golden scenarios on `SM-X930` with zero unlabeled clickables; the largest mean delta was `0.08` and the largest max delta was `11`. CI passed on `96c7950` (run 45084584532); both the signed release dry run (45085352367) and tag-triggered release workflow (45086131354) passed. Batch 85's other live device checks remain historical.
+At last code run (batch 99): 482 app unit tests (480 passed and 2 opt-in live-host/device tests skipped when unset),
+156 daemon/protocol tests, `assembleDebug`, and Clippy (four pre-existing warnings). Release assemble and ARM64
+`zigbuild` last ran in batch 88. Batch 93 passed all five accessibility/golden scenarios on `SM-X930` with zero unlabeled
+clickables; the largest mean delta was `0.08` and the largest max delta was `11`. CI passed on `958917b` (run
+45087494277); later local batches have no matching GitHub Actions run. Both the signed release dry run (45085352367)
+and tag-triggered release workflow (45086131354) passed on `96c7950`.
 
 ## Reference tablet (Galaxy Tab S11 Ultra, SM-X930)
 
