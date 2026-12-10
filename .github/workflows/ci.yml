@@ -46,7 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Unit tests and a debug build
         working-directory: apps/native-android-ide
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --info
       - name: Third-party notices are current
         run: |
           python3 scripts/third-party-notices.py
