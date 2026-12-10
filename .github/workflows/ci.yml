@@ -21,6 +21,9 @@ jobs:
       # The daemon's search runs ripgrep, as the guest has it; one test searches.
       - run: sudo apt-get install -y ripgrep
       - run: cargo test -p avf-daemon -p avf-protocol
+        env:
+          # Parallel tests can inherit another test's writable script fd just before exec (ETXTBSY).
+          RUST_TEST_THREADS: "1"
 
   app:
     name: App tests, debug build, notices
